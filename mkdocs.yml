@@ -30,6 +30,7 @@ theme:
 nav:
   - Home: index.md
   - Project guide: PROJECT_DOCUMENTATION.md
+  - Interview guide: INTERVIEW_GUIDE.md
   - Learning roadmap: LEARNING_ROADMAP.md
   - Evaluation guide: EVALUATION.md
   - Issues and solutions: ISSUES_AND_SOLUTIONS.md

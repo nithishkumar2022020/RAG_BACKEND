@@ -13,7 +13,8 @@ The implementation follows a practical hybrid retrieval pattern:
 
 This project is a FastAPI backend for PDF-based Q&A with Cognito authentication and
 per-user retrieval isolation in production. It can be extended with document lifecycle
-management, persistent job tracking, and front-end integrations.
+management, persistent job tracking, and front-end integrations. For a beginner-oriented
+walkthrough and interview question bank, see the [interview guide](INTERVIEW_GUIDE.md).
 
 ## 2. Current status
 
@@ -107,6 +108,7 @@ Key settings:
 - `EMBEDDING_REQUESTS_PER_MINUTE`: client-side request pacing target, default `30` (maximum `99`)
 - `EMBEDDING_RETRY_ATTEMPTS`: additional retries for Gemini 429 responses, default `3` (maximum `5`)
 - `EMBEDDING_DIMENSION`: embedding vector size, default `768`
+- `GEMINI_TIMEOUT_MS`: finite timeout for Gemini API calls in milliseconds, default `120000`
 - `MILVUS_URI`: Milvus/Zilliz endpoint; local default is `http://localhost:19530`
 - `MILVUS_TOKEN`: Zilliz Cloud cluster token; leave empty for unauthenticated local Milvus
 - `MILVUS_COLLECTION`: vector collection name, default `rag_chunks_v2`
@@ -116,6 +118,10 @@ Key settings:
   identity provider and app client
 - `CORS_ALLOWED_ORIGINS`: explicit browser origins for Flutter Web; wildcard origins are
   rejected
+- `CLOUDWATCH_LOGS_ENABLED`: enable direct CloudWatch Logs delivery; defaults to `false`
+- `CLOUDWATCH_LOG_REGION`: AWS region containing the pre-created log group; required when
+  CloudWatch logging is enabled
+- `CLOUDWATCH_LOG_GROUP`: existing log group name, default `/synqra/api`
 - `DATA_DIR`: local storage root, default `data`
 - `DOCUMENT_STORAGE_BACKEND`: `local` or `r2`, default `local`
 - `R2_ACCOUNT_ID`: Cloudflare account ID used to form the R2 S3-compatible endpoint
@@ -130,6 +136,10 @@ Key settings:
 - `TOP_K`: top results returned to the LLM, default `5`
 - `RRF_K`: reciprocal rank fusion constant, default `60`
 - `MAX_UPLOAD_BYTES`: file size limit, default `20 MiB`
+- `MAX_PDF_PAGES`: maximum pages extracted from a PDF, default `1000`
+- `MAX_EXTRACTED_CHARACTERS`: extracted-text limit across the PDF, default `500000`
+- `MAX_SEMANTIC_SENTENCES`: sentence limit per page before semantic embedding, default `10000`
+- `MAX_DOCUMENT_CHUNKS`: maximum chunks indexed for one document, default `10000`
 
 The environment file is `.env`, copied from `.env.example` during local setup.
 
@@ -159,13 +169,33 @@ server-side rather than relying on an opaque document ID.
 
 Authentication bypass is intended only for local development. Production settings reject
 disabled or incomplete Cognito configuration, Compose requires `APP_ENV` explicitly, and the
-EC2 workflow sets `APP_ENV=production`. The current Nginx configuration exposes HTTP only;
-do not test with real Cognito tokens until HTTPS is configured at a trusted load balancer or
-reverse proxy and direct instance ingress is appropriately restricted.
+EC2 workflow sets `APP_ENV=production`. Local Nginx exposes HTTP on port 80. The production overlay uses
+`nginx/production.conf`, publishes port 443, mounts Let's Encrypt certificate files, redirects
+ordinary HTTP traffic to HTTPS, and proxies HTTPS requests to the API. Real-token testing
+requires valid provisioned certificates, correct DNS and EC2/network configuration, and
+appropriately restricted direct instance ingress; Compose does not provision certificates.
 
 Flutter Web additionally requires `CORS_ALLOWED_ORIGINS` to list its exact HTTPS origin.
 Native Android and iOS clients do not use browser CORS. CORS does not replace authentication
 or TLS.
+
+### CloudWatch Logs
+
+The application can optionally send structured application events and error logs directly to
+CloudWatch Logs. Set `CLOUDWATCH_LOGS_ENABLED=true`, provide `CLOUDWATCH_LOG_REGION`, and
+pre-create `CLOUDWATCH_LOG_GROUP`. The handler does not create log groups; use a pre-created
+group with the desired retention and encryption settings. On EC2, provide permissions
+through an instance profile/role and the AWS SDK credential chain rather than storing access
+keys in `.env`. Ensure the container can access the approved credential provider (for an EC2
+instance role, verify IMDSv2/container hop-limit configuration). The role needs
+`logs:DescribeLogStreams`, `logs:CreateLogStream`, and `logs:PutLogEvents` for the configured
+group.
+
+Logs include ingestion stage starts/completions, elapsed time, extracted page/character
+counts, chunk counts, embedding batch starts/completions, and Milvus insertion timing. If a
+stage or batch has a start event without a corresponding completion event, that is the last
+observed point before it blocked or the process stopped. CloudWatch delivery is asynchronous;
+continue to retain container stdout/stderr for local diagnostics and fallback.
 
 ## 6. Runtime dependencies
 
@@ -174,6 +204,7 @@ The project depends on:
 - FastAPI for the REST API
 - Uvicorn for ASGI serving
 - Boto3 for the Cloudflare R2 S3-compatible API
+- Watchtower for batched CloudWatch Logs delivery
 - PyMuPDF (`pymupdf`) for PDF parsing
 - Google GenAI SDK for Gemini embeddings and answer generation
 - Milvus Python client (`pymilvus`) for vector storage and retrieval
@@ -208,8 +239,9 @@ build context and is not copied into the image. Local original PDFs are persiste
 `app_data` volume. View logs with `docker compose logs -f api nginx` and stop containers with
 `docker compose down`.
 
-The default setup targets the configured hosted Zilliz endpoint. To use the optional local Milvus
-stack, set `MILVUS_URI=http://milvus:19530` in `.env`, then run:
+The `.env.example` template uses `MILVUS_URI=http://localhost:19530`. For a hosted Zilliz
+endpoint, replace it with the cluster endpoint and set its token. To use the optional local
+Milvus stack from the API container, set `MILVUS_URI=http://milvus:19530` in `.env`, then run:
 
 ```bash
 docker compose --profile local-milvus up --build -d
@@ -260,9 +292,11 @@ pull the image and logs out at the end. On EC2, install Docker Engine and the Co
 clone this repository into `EC2_DEPLOY_PATH`, configure its `origin` remote so the workflow can
 fetch `main`, and create the runtime `.env` there. The workflow never transfers or overwrites
 `.env`. Ensure the EC2 security group and any fronting proxy permit the required HTTP/HTTPS
-traffic; Compose exposes Nginx over HTTP on port 80. The deployment sets production mode
-and verifies the Nginx port mapping, but it does not provision TLS. TLS termination and
-real-token testing remain separate production rollout requirements.
+traffic. The production Compose overlay publishes Nginx ports 80 and 443, mounts
+`nginx/production.conf` and `/etc/letsencrypt`, and runs an HTTPS health check. The workflow
+verifies both published port mappings and checks the HTTPS health URL on localhost. It does
+not provision or renew certificates, configure DNS, or change AWS security groups; those
+remain deployment prerequisites.
 
 The Compose API service uses `IMAGE_TAG` to select the GHCR tag. Local Compose runs may continue
 to build from source with `docker compose up --build`; the EC2 deployment sets `IMAGE_TAG` to the
@@ -300,6 +334,12 @@ The current job queue and statuses are in process memory, limited to one running
 upload. A process restart loses job statuses and stops in-flight work.
 
 The PDF validation and extraction logic is implemented in `app/services/pdf_ingestion.py`.
+Extraction rejects documents over `MAX_PDF_PAGES` before iterating pages and stops once
+`MAX_EXTRACTED_CHARACTERS` is exceeded. Semantic mode rejects an individual page above
+`MAX_SEMANTIC_SENTENCES` before requesting its sentence embeddings; clients can retry that
+upload with fixed-size chunking. Ingestion also rejects documents over `MAX_DOCUMENT_CHUNKS`
+before requesting final chunk embeddings. Configure these ceilings for the available memory,
+Gemini quota, and expected document sizes.
 
 ### 8.2 PDF extraction
 
@@ -334,6 +374,10 @@ returns a 429 response, the client honors its retry delay when available and ret
 `EMBEDDING_RETRY_ATTEMPTS` times. If the quota is still exhausted, the API responds with HTTP 429
 rather than a generic 503; check quota reset, project limits, and billing. The in-process limiter
 does not coordinate across multiple application instances sharing the same API key.
+Gemini requests have a finite `GEMINI_TIMEOUT_MS` timeout (milliseconds), so a stalled provider
+call fails the background job instead of holding the ingestion worker indefinitely. The default
+is 120 seconds per request; reduce it for faster failure or increase it if the provider regularly
+needs more time for a configured batch.
 
 Important behavior:
 
@@ -381,7 +425,11 @@ The retrieval pipeline in `app/services/retrieval.py`:
 - scores the query against the corpus
 - takes the strongest lexical matches as candidate results
 - combines dense vector results and lexical results using reciprocal rank fusion
-- reorders the combined results using the lexical score as a tie-breaker and keeps the highest-ranked final set
+- sorts the fused candidates primarily by BM25 lexical score, using fused order as a tie-breaker, and keeps the final top set
+
+This means BM25 score—not RRF score—is the primary final ordering key in the current
+implementation. Treat that as an implementation detail when describing hybrid ranking; a
+strict RRF or calibrated weighted ranking can be evaluated as a future improvement.
 
 The `hybrid_search()` function has the following significance:
 
@@ -620,7 +668,7 @@ This is a useful MVP, but it still has several practical gaps:
 - R2 objects do not yet have a user-scoped key namespace; no API currently exposes object reads
 - No background job queue for heavy indexing tasks
 - No PDF metadata indexing beyond textual pages
-- No production-grade observability or logging
+- No durable background queue or automatic recovery for jobs interrupted by process restart
 - No model versioning or A/B evaluation harness
 - Nginx rate limits are per-IP and need trusted client-IP handling behind a proxy
 
@@ -633,7 +681,7 @@ Potential future enhancements:
 3. Add persistent document ownership and ingestion-job records
 4. Add owner-checked document deletion, re-indexing, and R2 object lifecycle operations
 5. Improve chunking strategies for tables, headers, and references
-6. Add monitoring, tracing, and structured logs
+6. Add durable job recovery and incremental ingestion for workloads beyond configured PDF limits
 7. Review rate limits and trusted client-IP handling at the production proxy
 8. Add evaluation tests for answer quality and citation correctness
 
