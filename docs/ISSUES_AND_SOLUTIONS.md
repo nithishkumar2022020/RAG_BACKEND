@@ -37,7 +37,8 @@ the **status** below distinguishes those cases.
 | 13 | GHCR image publishing and EC2 deployment instructions changed over time | Current flow is `main` → GHCR → EC2; verify configured access |
 | 14 | EC2 Nginx did not publish host port 80 | Workflow now pins Compose inputs and checks publication; live EC2 check pending |
 | 15 | Public API needed authentication and user-level data separation | Implemented for Cognito; frontend/configuration and rollout steps remain |
-| 16 | SYNQRA's default URL did not match the deployed Compose ports | Correct production URL/TLS and frontend migration still required |
+| 16 | Large PDF ingestion stalled without stage visibility | Instrumented; processing ceilings and finite Gemini timeout added |
+| 17 | SYNQRA's default URL did not match the deployed Compose ports | Correct production URL/TLS and frontend migration still required |
 
 ## 1. Port 8000 appeared blank in the browser
 
@@ -357,7 +358,37 @@ owner filters for vector and whole-document queries. The full backend test suite
 production configuration, re-ingestion of pre-existing documents, and live EC2 verification
 remain required.
 
-## 16. SYNQRA endpoint did not match the deployed ports
+## 16. Large PDF ingestion needed observable processing stages
+
+**Observed:** Large uploads could remain in `processing` for a long time without identifying
+whether PDF extraction, semantic sentence embedding, final chunk embedding, or Milvus insert
+was active.
+
+**Historical resolution:** Optional direct CloudWatch Logs delivery was added through
+`CLOUDWATCH_LOGS_ENABLED`, `CLOUDWATCH_LOG_REGION`, and a pre-created
+`CLOUDWATCH_LOG_GROUP`. Structured application events identify ingestion stages and embedding
+batches, with counts and elapsed times on completion. The handler uses the AWS SDK credential
+chain, does not create log groups, and is disabled by default; local operation remains
+unchanged at that point. The Azure migration later replaced the application wiring; CloudWatch
+is no longer an active telemetry backend.
+
+Large PDF processing now has configurable page, extracted-character, per-page semantic
+sentence, and final chunk ceilings. Gemini API calls have a finite timeout. Input exceeding a
+ceiling ends with a failed job and a safe detail rather than proceeding into unbounded work.
+The initial defaults are 1,000 pages, 500,000 extracted characters, 10,000 semantic sentences
+per page, 10,000 chunks, and a 120-second Gemini request timeout; tune them to actual workload
+and resource capacity.
+
+**Verification:** PDF page/text rejection, semantic sentence and chunk limits, finite Gemini
+timeout configuration, and failed-job reporting are covered by tests. Full backend suite:
+79 passed and 3 subtests passed.
+
+**Historical deployment requirements:** Create the group and retention/encryption policy separately.
+Grant the EC2 instance role stream describe/create and log event write permissions scoped to
+that group. Configure the three environment values in the runtime environment. No AWS
+resources were created and no deployment was performed for this change.
+
+## 17. SYNQRA endpoint did not match the deployed ports
 
 **Observed:** SYNQRA's default endpoint was `http://localhost:8000/questions/stream`, but
 the Docker Compose production stack publishes Nginx on host port 80 and does not publish
@@ -379,6 +410,24 @@ timeout was expected, not evidence that the container was unhealthy.
 
 **Status:** Backend/frontend port mismatch identified. Final HTTPS domain, TLS termination,
 frontend production setting, and live device test remain to be completed.
+
+## 18. Azure migration foundation and data cutover
+
+**Request:** Move the application stack to Azure.
+
+**Implemented in the repository:** Azure OpenAI, AI Search, Blob, Entra ID, PostgreSQL, and
+Azure Monitor adapters; a Bicep foundation; a manually dispatched OIDC deployment workflow;
+and guarded dry-run-first utilities for R2 objects, research SQL rows, and re-embedded Milvus
+vectors. Entra owner-subject mappings are required for owned data during execution.
+
+**Not yet performed:** No Azure resources were provisioned, no credentials were supplied, and
+no live data or users were migrated. The current `main` workflow still deploys to EC2, and no
+production traffic cutover has happened. Local Bicep compilation could not be run because the
+host has no Azure CLI and its Docker daemon is unavailable.
+
+**Next:** Review the [Azure migration guide](AZURE_MIGRATION.md), confirm subscription, region,
+model quotas, identity-linking process, data window, and security settings, then validate the
+template and migration process in a non-production subscription before approving cutover.
 
 ## Ongoing maintenance rule
 

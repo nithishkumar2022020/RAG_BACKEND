@@ -1,4 +1,19 @@
 services:
+  migration:
+    image: ghcr.io/nithishkumar2022020/rag_backend:${IMAGE_TAG:-latest}
+    build:
+      context: .
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+      APP_ENV: ${APP_ENV:?APP_ENV must be set to development or production}
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-sqlite:////app/data/research.db}
+    volumes:
+      - app_data:/app/data
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+
   api:
     image: ghcr.io/nithishkumar2022020/rag_backend:${IMAGE_TAG:-latest}
     build:
@@ -8,6 +23,7 @@ services:
     environment:
       DATA_DIR: /app/data
       APP_ENV: ${APP_ENV:?APP_ENV must be set to development or production}
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-sqlite:////app/data/research.db}
     volumes:
       - app_data:/app/data
     healthcheck:
@@ -20,6 +36,29 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  research-worker:
+    image: ghcr.io/nithishkumar2022020/rag_backend:${IMAGE_TAG:-latest}
+    build:
+      context: .
+    env_file:
+      - .env
+    environment:
+      DATA_DIR: /app/data
+      APP_ENV: ${APP_ENV:?APP_ENV must be set to development or production}
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-sqlite:////app/data/research.db}
+    volumes:
+      - app_data:/app/data
+    command: ["python", "-m", "app.research.worker"]
+    depends_on:
+      migration:
+        condition: service_completed_successfully
+    profiles:
+      - research
     restart: unless-stopped
 
   nginx:

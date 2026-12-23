@@ -52,6 +52,20 @@ def _token(private_key, **overrides) -> str:
     return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "test-key"})
 
 
+def _entra_token(private_key, **overrides) -> str:
+    now = datetime.now(UTC)
+    claims = {
+        "iss": "https://login.microsoftonline.com/test-tenant/v2.0",
+        "sub": "user-entra-123",
+        "tid": "test-tenant",
+        "aud": "api://test-api",
+        "iat": now,
+        "exp": now + timedelta(minutes=5),
+        **overrides,
+    }
+    return jwt.encode(claims, private_key, algorithm="RS256", headers={"kid": "test-key"})
+
+
 def _credentials(token: str) -> HTTPAuthorizationCredentials:
     return HTTPAuthorizationCredentials(scheme="Bearer", credentials=token)
 
@@ -132,6 +146,65 @@ def test_missing_bearer_token_is_rejected_when_authentication_enabled():
     assert error.value.headers == {"WWW-Authenticate": "Bearer"}
 
 
+def test_entra_id_access_token_is_accepted(monkeypatch, cognito_test_keys):
+    class FakeJwksClient:
+        def get_signing_key_from_jwt(self, token: str):
+            return SimpleNamespace(key=cognito_test_keys.public_key())
+
+    monkeypatch.setattr(
+        "app.core.auth._entra_jwks_client",
+        lambda tenant_id: FakeJwksClient(),
+    )
+    settings = Settings(
+        identity_provider="entra_id",
+        entra_tenant_id="test-tenant",
+        entra_api_audience="api://test-api",
+        _env_file=None,
+    )
+
+    claims = require_authenticated_client(_credentials(_entra_token(cognito_test_keys)), settings)
+
+    assert claims is not None
+    assert claims["sub"] == "user-entra-123"
+
+
+@pytest.mark.parametrize(
+    "claim_overrides",
+    [
+        {"aud": "api://other-api"},
+        {"tid": "other-tenant"},
+        {"iss": "https://login.microsoftonline.com/other-tenant/v2.0"},
+    ],
+)
+def test_entra_id_rejects_wrong_audience_or_tenant(
+    monkeypatch,
+    cognito_test_keys,
+    claim_overrides,
+):
+    class FakeJwksClient:
+        def get_signing_key_from_jwt(self, token: str):
+            return SimpleNamespace(key=cognito_test_keys.public_key())
+
+    monkeypatch.setattr(
+        "app.core.auth._entra_jwks_client",
+        lambda tenant_id: FakeJwksClient(),
+    )
+    settings = Settings(
+        identity_provider="entra_id",
+        entra_tenant_id="test-tenant",
+        entra_api_audience="api://test-api",
+        _env_file=None,
+    )
+
+    with pytest.raises(HTTPException) as error:
+        require_authenticated_client(
+            _credentials(_entra_token(cognito_test_keys, **claim_overrides)),
+            settings,
+        )
+
+    assert error.value.status_code == 401
+
+
 def test_question_endpoint_requires_token_when_cognito_auth_is_enabled():
     app.dependency_overrides[get_settings] = lambda: _settings()
     try:
@@ -199,6 +272,7 @@ def test_production_settings_reject_disabled_cognito_auth():
             cognito_app_client_id="client",
             gemini_api_key="configured",
             milvus_uri="https://cluster.example.test",
+            research_database_url="postgresql+psycopg://user:password@db.example.test/research",
             _env_file=None,
         )
 
@@ -212,6 +286,7 @@ def test_production_settings_accept_complete_remote_configuration():
         cognito_app_client_id="client",
         gemini_api_key="configured",
         milvus_uri="https://cluster.example.test",
+        research_database_url="postgresql+psycopg://user:password@db.example.test/research",
         _env_file=None,
     )
 

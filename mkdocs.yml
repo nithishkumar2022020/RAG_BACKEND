@@ -1,5 +1,5 @@
 site_name: PDF RAG
-site_description: Architecture, API, operations, and learning guide for the PDF RAG project
+site_description: Architecture, API, operations, Azure migration, and learning guide for the PDF RAG project
 site_url: https://nithishkumar2022020.github.io/RAG_BACKEND/
 repo_url: https://github.com/nithishkumar2022020/RAG_BACKEND
 
@@ -33,6 +33,8 @@ nav:
   - Interview guide: INTERVIEW_GUIDE.md
   - Learning roadmap: LEARNING_ROADMAP.md
   - Evaluation guide: EVALUATION.md
+  - Research Agent: RESEARCH_AGENT.md
+  - Azure migration: AZURE_MIGRATION.md
   - Issues and solutions: ISSUES_AND_SOLUTIONS.md
 
 markdown_extensions:

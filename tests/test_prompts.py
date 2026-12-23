@@ -57,7 +57,7 @@ def test_answer_prompts_for_general_and_judgment_questions(capsys):
         _env_file=None,
     )
 
-    with patch("app.services.rag.genai.Client") as client_factory:
+    with patch("app.services.azure_openai.genai.Client") as client_factory:
         service = RagService(settings, store)
         service._embed = lambda texts, task: [[1.0, 0.0] for _ in texts]
 

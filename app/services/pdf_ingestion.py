@@ -1,6 +1,6 @@
 import re
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from math import sqrt
 
 
@@ -112,7 +112,11 @@ def semantic_chunk_sentences(
     return chunks
 
 
-def extract_pdf(content: bytes) -> list[tuple[int, str]]:
+def extract_pdf(
+    content: bytes,
+    max_pages: int | None = None,
+    max_extracted_characters: int | None = None,
+) -> list[tuple[int, str]]:
     import pymupdf as fitz
 
     if b"%PDF-" not in content[:1024]:
@@ -121,19 +125,75 @@ def extract_pdf(content: bytes) -> list[tuple[int, str]]:
         with fitz.open(stream=content, filetype="pdf") as document:
             if document.needs_pass:
                 raise ValueError("Password-protected PDFs are not supported")
-            return [
-                (number, page.get_text("text").strip()) for number, page in enumerate(document, 1)
-            ]
+            if max_pages is not None and document.page_count > max_pages:
+                raise ValueError(f"PDF exceeds the {max_pages}-page processing limit")
+
+            pages = []
+            extracted_characters = 0
+            for number, page in enumerate(document, 1):
+                text = page.get_text("text").strip()
+                extracted_characters += len(text)
+                if (
+                    max_extracted_characters is not None
+                    and extracted_characters > max_extracted_characters
+                ):
+                    raise ValueError(
+                        "PDF exceeds the "
+                        f"{max_extracted_characters}-character extracted-text limit"
+                    )
+                pages.append((number, text))
+            return pages
     except (fitz.FileDataError, RuntimeError) as error:
         raise ValueError("PDF is invalid or unreadable") from error
 
 
-def validate_pdf_upload(filename: str, content: bytes, max_bytes: int) -> list[tuple[int, str]]:
+def iter_render_pdf_pages(
+    content: bytes,
+    max_pages: int,
+    max_image_dimension: int = 1600,
+) -> Iterator[tuple[int, bytes]]:
+    import pymupdf as fitz
+
+    if max_pages <= 0 or max_image_dimension <= 0:
+        raise ValueError("Visual analysis limits must be positive")
+    try:
+        with fitz.open(stream=content, filetype="pdf") as document:
+            if document.needs_pass:
+                raise ValueError("Password-protected PDFs are not supported")
+            if document.page_count > max_pages:
+                raise ValueError(f"Visual analysis supports at most {max_pages} pages per PDF")
+
+            for number, page in enumerate(document, 1):
+                page_size = max(page.rect.width, page.rect.height)
+                if page_size <= 0:
+                    raise ValueError(f"PDF page {number} has invalid dimensions")
+                scale = min(1.5, max_image_dimension / page_size)
+                pixmap = page.get_pixmap(
+                    matrix=fitz.Matrix(scale, scale),
+                    colorspace=fitz.csRGB,
+                    alpha=False,
+                )
+                yield number, pixmap.tobytes("png")
+    except (fitz.FileDataError, RuntimeError) as error:
+        raise ValueError("PDF is invalid or unreadable") from error
+
+
+def validate_pdf_upload(
+    filename: str,
+    content: bytes,
+    max_bytes: int,
+    max_pages: int | None = None,
+    max_extracted_characters: int | None = None,
+) -> list[tuple[int, str]]:
     if not filename.lower().endswith(".pdf"):
         raise ValueError("Only PDF files are supported")
     if len(content) > max_bytes:
         raise ValueError(f"PDF exceeds the {max_bytes}-byte upload limit")
-    return extract_pdf(content)
+    return extract_pdf(
+        content,
+        max_pages=max_pages,
+        max_extracted_characters=max_extracted_characters,
+    )
 
 
 def build_chunks(

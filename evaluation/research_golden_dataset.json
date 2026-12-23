@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "description": "Invented research evidence for deterministic lexical retrieval evaluation.",
+  "sources": [
+    {
+      "key": "marsh-carbon",
+      "kind": "scholarly_record",
+      "access_level": "abstract",
+      "title": "Carbon storage in a fictional coastal marsh",
+      "evidence": [
+        {
+          "key": "marsh-carbon-results",
+          "page": 4,
+          "text": "The fictional study estimated that the Northstar marsh stores 18 tonnes of carbon per hectare in its upper soil layer."
+        },
+        {
+          "key": "marsh-carbon-method",
+          "page": 2,
+          "text": "Researchers sampled soil cores from six sites across the Northstar marsh."
+        }
+      ]
+    },
+    {
+      "key": "urban-pollinators",
+      "kind": "scholarly_record",
+      "access_level": "abstract",
+      "title": "Pollinator visits in a fictional city garden network",
+      "evidence": [
+        {
+          "key": "pollinator-visits",
+          "page": 6,
+          "text": "Native flower plots received more pollinator visits than the control plots during the summer observation period."
+        }
+      ]
+    },
+    {
+      "key": "field-protocol",
+      "kind": "uploaded_pdf",
+      "access_level": "user_provided",
+      "title": "Fictional field sampling protocol",
+      "evidence": [
+        {
+          "key": "field-protocol-replicates",
+          "page": 3,
+          "text": "Each field site used three replicate soil cores collected at least ten metres apart."
+        }
+      ]
+    }
+  ],
+  "cases": [
+    {
+      "id": "marsh-carbon-estimate",
+      "query": "How much carbon does the Northstar marsh store per hectare?",
+      "relevant_evidence_keys": ["marsh-carbon-results"],
+      "expected_citations": [{"source_key": "marsh-carbon", "page": 4}]
+    },
+    {
+      "id": "soil-core-replicates",
+      "query": "How many replicate soil cores were collected at each field site?",
+      "relevant_evidence_keys": ["field-protocol-replicates"],
+      "expected_citations": [{"source_key": "field-protocol", "page": 3}]
+    },
+    {
+      "id": "pollinator-comparison",
+      "query": "Which plots had more pollinator visits during summer?",
+      "relevant_evidence_keys": ["pollinator-visits"],
+      "expected_citations": [{"source_key": "urban-pollinators", "page": 6}]
+    }
+  ]
+}

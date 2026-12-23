@@ -21,7 +21,7 @@ def test_rag_streams_gemini_text_then_citations():
         embedding_requests_per_minute=99,
         _env_file=None,
     )
-    with patch("app.services.rag.genai.Client") as client_factory:
+    with patch("app.services.azure_openai.genai.Client") as client_factory:
         service = RagService(settings, FakeStore())
         service._embed = lambda texts, task: [[1.0, 0.0] for _ in texts]
         chunks = [

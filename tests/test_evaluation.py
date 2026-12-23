@@ -7,6 +7,9 @@ from unittest.mock import patch
 import pytest
 
 from app.evaluation.metrics import citation_scores, mean_metrics, retrieval_scores, token_scores
+from app.evaluation.research_runner import DEFAULT_DATASET as RESEARCH_DEFAULT_DATASET
+from app.evaluation.research_runner import evaluate as evaluate_research
+from app.evaluation.research_runner import load_dataset as load_research_dataset
 from app.evaluation.runner import (
     DEFAULT_DATASET,
     _compare_reports,
@@ -216,3 +219,15 @@ def test_baseline_comparison_rejects_different_cutoffs(tmp_path):
         assert "same cutoff" in str(error)
     else:
         raise AssertionError("Expected comparison with a different cutoff to fail")
+
+
+def test_offline_research_evaluation_measures_lexical_retrieval_and_citations():
+    dataset = load_research_dataset(RESEARCH_DEFAULT_DATASET)
+
+    first = evaluate_research(dataset, cutoff=3)
+    second = evaluate_research(dataset, cutoff=3)
+
+    assert first["aggregate"]["retrieval"]["hit_rate"] == 1
+    assert first["aggregate"]["citations"]["recall"] == 1
+    assert first["cases"] == second["cases"]
+    assert "does not score generated claim support" in first["scope_note"]

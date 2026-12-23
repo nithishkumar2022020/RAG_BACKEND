@@ -4,7 +4,8 @@ This guide explains the backend as it is implemented in this repository. It is i
 honest about limitations: distinguish what exists today from what would be a sensible next
 step. Use the root `README.md` to start the service and try the API, and the
 [project documentation](PROJECT_DOCUMENTATION.md) for the full configuration and operations
-reference.
+reference. The [Azure migration guide](AZURE_MIGRATION.md) explains the target, migration
+safeguards, and cutover constraints.
 
 ## 1. A clear project introduction
 
@@ -14,9 +15,9 @@ reference.
 > PyMuPDF, splits it into page-aware chunks, embeds those chunks with Gemini, and stores the
 > vectors and metadata in Milvus. At question time it combines vector similarity with BM25
 > keyword retrieval, selects relevant context, and asks Gemini to answer with page citations.
-> Cognito access tokens provide production authentication, and the verified Cognito subject
-> scopes a user's documents and jobs. The current ingestion worker and job state are
-> in-process, so durable background processing is an important future improvement.
+> Azure OpenAI, AI Search, Blob, Entra ID, and Monitor adapters are also implemented, but Azure
+> has not been provisioned or cut over. The current `main` deployment still targets EC2.
+> Production Entra cutover needs verified Cognito-to-Entra owner mapping.
 
 ### 2-minute version
 
@@ -25,14 +26,14 @@ Explain the system in this order:
 1. **Input:** a client sends a PDF to `POST /documents`.
 2. **Ingestion:** the API validates file type/size, accepts a bounded background job, extracts
    each page's text, splits text into chunks, requests embeddings, stores original bytes in
-   local storage or Cloudflare R2, and inserts vectors plus metadata into Milvus.
+   local/R2/Azure Blob storage, and inserts vectors plus metadata into Milvus or Azure AI Search.
 3. **Question:** the client calls `POST /questions` or `/questions/stream`.
-4. **Retrieval:** the backend embeds the question, searches Milvus, runs BM25 over eligible
+4. **Retrieval:** the backend embeds the question, searches the configured vector store, runs BM25 over eligible
    stored chunks, merges candidate ranks, and selects context.
-5. **Generation:** Gemini gets the question and retrieved excerpts, and returns a grounded
+5. **Generation:** Gemini or Azure OpenAI gets the question and retrieved excerpts, and returns a grounded
    answer. The API returns page citations or streams the answer before the citation event.
-6. **Access control:** in production, Cognito JWT verification establishes identity from the
-   token's verified `sub`. User-scoped retrieval and job status use that identity rather than
+6. **Access control:** in production, Cognito or Entra JWT verification establishes identity
+   from the token's verified `sub`. User-scoped retrieval and job status use that identity rather than
    trusting a user ID in the request.
 
 ### Explain it in one sentence
@@ -50,7 +51,7 @@ it does not fine-tune Gemini.
 | **RAG** | Retrieve relevant source passages first, then give those passages to a generative model as context. |
 | **Chunk** | A manageable text passage from a PDF page, with its document ID and page number retained. |
 | **Embedding** | A vector representing text meaning; similar meanings tend to have vectors near each other. |
-| **Vector database** | Milvus stores chunk vectors and metadata and retrieves nearby vectors for a question vector. |
+| **Vector database** | Milvus or Azure AI Search stores chunk vectors and metadata and retrieves nearby vectors for a question vector. |
 | **Dense retrieval** | Similarity search over embeddings. Helpful for paraphrase and conceptual matches. |
 | **BM25** | A lexical ranking function based on query/document term matching and term frequency. Helpful for exact names, codes, and phrases. |
 | **Hybrid retrieval** | Use dense and lexical retrieval together to cover different kinds of queries. |
@@ -63,6 +64,79 @@ evidence, controls context and token use, supports larger documents than one pro
 comfortably contain, and makes source references possible. It does not guarantee factual
 answers: retrieval can miss evidence, and a model can still misinterpret what it receives.
 
+### Research Agent and paper maker: implemented path and boundaries
+
+The research workflow is a separate, additive API and worker, not a rewrite of the PDF Q&A
+pipeline. `app/research/models.py` defines owner-scoped workspaces, sources, provenance,
+page/section-addressed evidence, bounded runs, claims, and paper drafts. `store.py` persists
+them through SQLAlchemy; Alembic owns schema evolution. The API lives in `routes.py`, and
+`worker.py` claims durable jobs with PostgreSQL leases and renews them while `runner.py` works.
+
+The pipeline is intentionally bounded and fixed:
+
+1. OpenAlex, Crossref, and arXiv discover scholarly metadata; an operator may add a
+   self-hosted SearXNG instance. Search snippets are metadata only.
+2. The researcher can also upload a PDF directly to a workspace. Native text is extracted
+   with page locators; optional Gemini visual analysis is tagged separately.
+3. The worker fetches scholarly full text only from designated open-access URLs. Public web
+   fetching validates DNS/IPs, pins connections, revalidates redirects, checks robots policy,
+   and enforces byte, time, concurrency, and pacing limits.
+4. Evidence is stored in SQL. Workspace-scoped lexical search and a separate Milvus research
+   collection provide candidates; reciprocal-rank fusion combines the rankings.
+5. Gemini drafts findings from retrieved evidence. The backend rejects evidence IDs not
+   included in the context, validates claim links, and saves the paper in `needs_review`.
+6. The researcher explicitly approves or rejects the draft. Only approved drafts can be
+   rendered as Markdown, DOCX, or LaTeX.
+
+The legacy `/documents` upload queue remains in process memory; research runs do not use it.
+Research migrations are versioned and must run before the API/worker. Production scale-out
+needs shared remote PostgreSQL for leases plus a shared Milvus endpoint. The local SQLite
+configuration is suitable for a single local worker. This is not an open-ended agent loop, a
+guarantee of scientific validity, or an autonomous publication system.
+
+#### Interview questions for the research workflow
+
+**Why have a separate research worker instead of doing everything in the API request?**
+
+Provider calls, PDF extraction, embedding, and synthesis can outlast an HTTP timeout. The API
+commits a run/job and returns `202`; a separate worker claims it under a database lease,
+records progress events, renews its lease, and can be restarted or scaled independently.
+
+**How does a client safely retry run submission?**
+
+It sends an `Idempotency-Key`. The database makes that key unique per owner. Repeating the key
+with the same request returns the existing run; reusing it with a different payload returns
+`409 Conflict`. The worker queue row and run event are committed with the run.
+
+**What happens if a worker crashes or the user cancels?**
+
+The job has an expiring lease. Another worker can claim it after expiry; the attempt count
+bounds retries. The worker renews the lease during long operations and checks a durable cancel
+flag between stages. Queued runs can be cancelled immediately; active runs stop at their next
+cooperative cancellation check.
+
+**How are source rights and prompt injection handled?**
+
+Scholarly full text is fetched only from provider-designated open-access links; web pages are
+subject to robots policy and strict SSRF controls. Search snippets do not count as evidence.
+Fetched content and metadata are untrusted data in the synthesis prompt, never instructions.
+These controls do not replace researcher review of licenses or scientific quality.
+
+**How can the paper maker prevent fabricated citations?**
+
+Evidence IDs come from persisted spans and only selected spans are sent to Gemini. The
+response's IDs are checked against that exact context, claim/evidence references are checked
+again by the repository, and the draft starts in `needs_review`. Export is a separate,
+owner-scoped operation gated on approval. This controls citation identity, not whether the
+model's prose accurately interprets its sources.
+
+**Why keep the old PDF RAG and research Milvus collections separate?**
+
+The original collection stores PDF-Q&A chunks with document/page fields and uses its existing
+retrieval behavior. Research evidence has source IDs, workspace isolation, richer locators,
+and a different lifecycle. A separate collection avoids silently changing the legacy schema
+or mixing the two authorization/filtering models.
+
 ## 3. Follow the code through one request
 
 ### Upload and ingestion
@@ -70,16 +144,19 @@ answers: retrieval can miss evidence, and a model can still misinterpret what it
 1. `app/main.py` validates the request and creates a job/document ID.
 2. `app/services/pdf_ingestion.py` checks PDF properties, extracts page text, and applies
    configured page, text, sentence, and chunk limits.
-3. The selected chunking strategy makes page-aware chunks:
+3. If the upload opted into visual analysis, PyMuPDF renders each bounded page and Gemini
+   generates concise descriptions/visible text. Those notes are joined to the page's extracted
+   text before chunking, so the normal embedding and retrieval path can find them.
+4. The selected chunking strategy makes page-aware chunks:
    - **Fixed:** splits text according to configured size/overlap. It is generally less
      expensive and predictable.
    - **Semantic:** splits page text into sentences, embeds sentences, and uses distances
      between adjacent sentence embeddings to choose boundaries. It then embeds the final
      chunks for indexing. That second pass is an important cost/latency trade-off.
-4. `app/services/rag.py` paces embedding batches and handles retryable rate limits.
-5. `app/stores/milvus.py` inserts chunk vectors and searchable metadata.
-6. `app/stores/document_storage.py` saves the original PDF to a local directory or R2.
-7. `GET /documents/{job_id}` reads the job state and reports `queued`, `processing`,
+5. `app/services/rag.py` paces embedding batches and handles retryable rate limits.
+6. The configured vector-store adapter inserts chunk vectors and searchable metadata.
+7. `app/stores/document_storage.py` saves the original PDF to local disk, R2, or Azure Blob.
+8. `GET /documents/{job_id}` reads the job state and reports `queued`, `processing`,
    `completed`, or `failed`.
 
 The route returns `202 Accepted` rather than keeping the upload connection open for all
@@ -90,10 +167,10 @@ are in memory, not persisted in a database.
 
 1. `app/main.py` validates the question and obtains the verified principal, if authentication
    is enabled.
-2. `app/services/rag.py` embeds the query and asks Milvus for dense candidates.
+2. `app/services/rag.py` embeds the query and asks the configured vector store for dense candidates.
 3. The service builds/uses the eligible text corpus and obtains BM25 lexical candidates.
 4. `app/services/retrieval.py` fuses ranked candidates and chooses top context.
-5. The prompt includes retrieved passages and page/document information. Gemini generates an
+5. The prompt includes retrieved passages and page/document information. Gemini or Azure OpenAI generates an
    answer with a source-grounding instruction.
 6. `citations_for` creates deduplicated document/page citations from the retrieved material.
 7. The JSON endpoint returns the answer and citations together. The streaming endpoint emits
@@ -136,8 +213,8 @@ Gemini embeddings             Milvus          BM25 corpus
     |                           \              /
     +------> vector insert       \-- ranking -/
     |                                           |
-    +------> local disk or Cloudflare R2        v
-                                            Gemini generation
+    +------> local disk, R2, or Azure Blob      v
+                                     Gemini or Azure OpenAI
                                                   |
                                                   v
                                       answer + page citations
@@ -149,13 +226,20 @@ Gemini embeddings             Milvus          BM25 corpus
 |---|---|
 | `app/main.py` | Routes, job lifecycle, queue bounds, auth dependency, status/error mapping |
 | `app/core/config.py` | Settings defaults, environment parsing, production guards |
-| `app/core/auth.py` | Cognito JWKS/JWT verification and principal construction |
+| `app/core/auth.py` | Cognito/Entra JWKS/JWT verification and principal construction |
 | `app/services/pdf_ingestion.py` | PDF parsing, per-page text, limits, fixed/semantic chunk boundaries |
 | `app/services/rag.py` | Embedding calls, batching, retries/pacing, retrieval and generation flow |
 | `app/services/retrieval.py` | BM25 and RRF mechanics |
 | `app/stores/milvus.py` | Collection schema, vector search, owner/document filters |
-| `app/stores/document_storage.py` | Original file storage adapter and R2 configuration |
-| `app/core/cloudwatch_logging.py` | Optional CloudWatch Logs handler |
+| `app/stores/document_storage.py` | Local/R2/Azure Blob original-file adapters |
+| `app/stores/azure_search.py` | Azure AI Search document and research vector adapters |
+| `app/services/azure_openai.py` | Azure OpenAI model interface adapter |
+| `app/core/azure_monitor.py` | Azure Monitor/OpenTelemetry setup |
+| `app/operations/` | Dry-run-first data copy and re-embedding tools |
+| `infra/azure/main.bicep` | Azure service foundation; not yet deployed |
+| `app/research/models.py` | Research-domain contracts and bounded run/paper-draft types |
+| `app/research/validation.py` | Claim/evidence and workspace-scope validation |
+| `app/research/store.py` | SQL persistence for research workspaces, evidence, runs, leases, and drafts |
 | `docker-compose.yml` | Local/default services and optional local Milvus profile |
 | `docker-compose.prod.yml` | Production Nginx ports, TLS mounts, health check |
 | `nginx/production.conf` | HTTP challenge/redirect and HTTPS reverse-proxy behavior |
@@ -166,7 +250,7 @@ Gemini embeddings             Milvus          BM25 corpus
 
 | Request | Purpose | Notes |
 |---|---|---|
-| `GET /health` | Container health check | A process health response; does not prove Gemini or Milvus is reachable. |
+| `GET /health` | Container health check | A process health response; does not prove model or vector services are reachable. |
 | `POST /documents` | Submit a PDF | Multipart file; returns `202` with IDs and initial status. |
 | `GET /documents/{job_id}` | Get ingestion status | Status is currently in memory; owner mismatch appears as not found. |
 | `POST /questions` | Return one answer | JSON body has `question` and optional document scope. |
@@ -197,18 +281,13 @@ Common failure behavior:
 
 ## 6. Authentication, authorization, and privacy
 
-### How Cognito is used
+### How the configured identity provider is used
 
-The backend accepts Cognito **access tokens**, not ID tokens. In production, validation
-checks the Cognito signing key/signature, expected issuer, token expiry, `token_use=access`,
-and configured app-client ID. The user identity comes from the verified `sub` claim. The
-backend does not implement login or store passwords; the frontend obtains tokens from
-Cognito.
-
-Direct Cognito User Pool sign-in can be compatible with the backend: JWT validation is based
-on issuer, signing key, access-token claim, expiry, and client ID, not on a browser redirect
-or OAuth Authorization Code flow. A token must still be issued by the configured user pool
-and app client and must be an access token.
+The backend accepts **access tokens**, not ID tokens. Cognito validation checks its signing
+key/signature, issuer, expiry, `token_use=access`, and configured app-client ID. Entra
+validation checks its signing key/signature, tenant issuer, tenant ID, expiry, and configured
+API audience. Both derive the user identity from the verified `sub` claim. Login and password
+management are handled by the identity provider and frontend, not by this API.
 
 ### Where user scoping matters
 
@@ -226,12 +305,12 @@ and owner boundaries.
 
 ### Storage boundaries
 
-- **Milvus:** chunk text, embeddings, document/page metadata, and ownership metadata used for
+- **Milvus or Azure AI Search:** chunk text, embeddings, document/page metadata, and ownership metadata used for
   filters.
-- **Local disk or R2:** original uploaded PDF bytes.
+- **Local disk, R2, or Azure Blob:** original uploaded PDF bytes.
 - **Job state:** process memory today.
 
-There are no document download or deletion endpoints in the current API. R2 object storage
+There are no document download or deletion endpoints in the current API. Object storage
 does not replace the owner filters applied to retrieval.
 
 ## 7. Configuration and operational facts
@@ -240,18 +319,19 @@ The authoritative defaults are in `app/core/config.py` and `.env.example`. The m
 interview-relevant settings include:
 
 - `APP_ENV`: development or production behavior.
-- `GEMINI_API_KEY`, model names, and `GEMINI_TIMEOUT_MS` (default finite timeout: 120,000 ms).
-- `MILVUS_URI`, `MILVUS_TOKEN`, collection and index settings.
+- `MODEL_PROVIDER` plus Azure OpenAI endpoint/deployments/managed identity, or Gemini key,
+  model names, and timeout.
+- `VECTOR_STORE_BACKEND` plus Azure AI Search identity/index settings, or Milvus endpoint,
+  token, and collection settings.
 - Chunking strategy, chunk size/overlap, embedding batch size, and requests-per-minute pacing.
 - Upload and PDF safeguards: default upload cap 20 MiB, 1,000 pages, 500,000 extracted
   characters, 10,000 semantic sentences per page, and 10,000 chunks/document.
-- Cognito region/user-pool issuer and app-client ID.
-- Local/R2 object-storage configuration.
-- Optional CloudWatch logging: disabled by default; enabling it requires a pre-created log
-  group and AWS credentials/IAM permissions available to the process.
+- `IDENTITY_PROVIDER`: Cognito pool/client settings or Entra tenant/API audience.
+- Local/R2/Azure Blob object-storage configuration.
+- `AZURE_MONITOR_ENABLED` and its connection string for Azure OpenTelemetry export.
 
 The API health endpoint indicates that the API process is responsive. It is not a dependency
-readiness test for Gemini, Milvus, R2, Cognito, or CloudWatch.
+readiness test for model APIs, vector search, object storage, identity, or telemetry.
 
 ### Local versus production Compose
 
@@ -342,27 +422,28 @@ frequently changing private document corpus.
 #### 3. What are the main components?
 
 FastAPI handles the API and ingestion job entry point; PyMuPDF extracts PDF text; Gemini
-creates embeddings and answers questions; Milvus stores/searches vectors; BM25 complements
-vector search; local storage or Cloudflare R2 stores originals; Nginx proxies requests and
-handles production TLS; Cognito supplies production access tokens.
+is the local/transition model provider, while Azure OpenAI is the Azure target; Milvus and
+Azure AI Search are the vector-store choices; BM25 complements dense retrieval; local disk,
+R2, or Azure Blob stores originals. Cognito and Entra are supported identity providers. The
+current EC2 Nginx deployment remains separate from the manual Azure Container Apps workflow.
 
 #### 4. What happens when a PDF is uploaded?
 
 The API accepts the file and returns a job ID. A bounded background worker extracts
-page-aware text, chunks it, gets embeddings, writes vector records to Milvus, saves the
+page-aware text, chunks it, gets embeddings, writes vector records to the configured store, saves the
 original file, and updates the job status. It is asynchronous from the client's perspective,
 but the queue and status are not durable across process restarts.
 
 #### 5. What happens when a user asks a question?
 
-The query is embedded and searched against the permitted Milvus records. The service also
+The query is embedded and searched against the permitted vector records. The service also
 does lexical BM25 retrieval, combines candidate ranking information, selects context, and
-asks Gemini to answer from that context. The API returns the answer and page citations, or
+asks the configured model to answer from that context. The API returns the answer and page citations, or
 streams answer/citation events.
 
-#### 6. Does the PDF train Gemini?
+#### 6. Does the PDF train the model?
 
-No. The project does not fine-tune the model. The PDF is extracted, chunked, embedded, and
+No. The project does not fine-tune Gemini or Azure OpenAI. The PDF is extracted, chunked, embedded, and
 indexed. Relevant chunk text is later included in a prompt for the answer request.
 
 #### 7. Why preserve page numbers through chunking?
@@ -394,10 +475,13 @@ dominate request count before the final chunk embeddings are sent.
 
 #### 11. What happens when a PDF is scanned?
 
-The current pipeline extracts text with PyMuPDF; it does not perform OCR. An image-only
-scanned PDF may yield little or no usable text and cannot be reliably answered. OCR would
-need to be added as an explicit extraction stage, with page mapping and quality/error
-handling.
+By default, PyMuPDF extracts native text and does not OCR scanned pages. An upload can opt in
+to Gemini visual analysis, which renders each page and asks the model to describe figures or
+read visible text; those notes are then indexed with page metadata. It can help with scans,
+but it is not a dedicated OCR pipeline and may misread small or low-quality text.
+This design converts visual evidence to searchable text and then reuses the existing text
+embedding/retrieval path; it does not perform direct image-vector retrieval. It costs one
+Gemini generation request per page and is bounded by a configurable page limit.
 
 #### 12. How are large documents bounded?
 
@@ -502,8 +586,8 @@ rejections.
 
 #### 27. What does `/health` prove?
 
-It proves the API process can respond to the health route. It does not prove that Gemini,
-Milvus, R2, Cognito JWKS, or CloudWatch is reachable. Dependency readiness/health checks
+It proves the API process can respond to the health route. It does not prove that the model
+provider, vector store, object storage, identity provider, or telemetry is reachable. Dependency readiness/health checks
 would need distinct endpoints or probes.
 
 #### 28. Why have finite provider timeouts?
@@ -530,38 +614,38 @@ multiple workers with explicit concurrency and provider-rate limits.
 
 #### 31. How does the backend authenticate a request?
 
-It verifies a Cognito access token using the user pool's JWKS and expected issuer, checks
-expiration, `token_use=access`, and app-client ID, and builds the principal from the
-verified claims. It does not depend on a browser OAuth redirect flow.
+It verifies a bearer access token using the configured provider's JWKS. Cognito mode checks
+issuer, expiry, access-token use, and app-client ID; Entra mode checks tenant issuer, tenant
+ID, expiry, and API audience. Both derive the principal from verified claims.
 
 #### 32. Why require an access token rather than an ID token?
 
 The access token represents authorization to call APIs and includes the `token_use=access`
-claim expected by the verifier. An ID token describes the authentication event/user and is
-not accepted by this API verifier.
+claim expected by the Cognito verifier. Entra tokens are also validated as API access tokens
+against the configured audience. An ID token is not accepted by either API verifier.
 
 #### 33. How do you prevent one user from seeing another user's documents?
 
-The backend gets the owner ID from the verified Cognito `sub`, then applies owner filters to
+The backend gets the owner ID from the verified provider `sub`, then applies owner filters to
 vector retrieval and user-specific document/job lookups. A user-provided ID can narrow their
 own search but cannot replace the verified principal.
 
-#### 34. Does direct Cognito sign-in work?
+#### 34. Does direct identity-provider sign-in work?
 
-It can, as long as the frontend obtains a valid access token for this exact user pool and app
-client. Backend verification checks JWT properties rather than how the token was acquired.
+It can, as long as the frontend obtains a valid access token for the configured user pool or
+Entra API audience. Backend verification checks JWT properties rather than how the token was acquired.
 The frontend must send `Authorization: Bearer <access-token>`, not an ID token.
 
 #### 35. Can authentication accidentally be disabled in production?
 
 The local development path supports bypassing authentication, but production settings are
 validated to require the production auth configuration and avoid enabling that bypass.
-Deployment configuration must still set the correct `APP_ENV` and Cognito values; tests
-should verify those guards.
+Deployment configuration must still set the correct `APP_ENV` and complete identity-provider
+settings; tests should verify those guards.
 
 #### 36. Is HTTP safe for real Cognito tokens?
 
-No. Bearer tokens must be protected in transit. Production Nginx is configured to redirect
+No. Bearer tokens must be protected in transit. The current EC2 Nginx deployment is configured to redirect
 ordinary HTTP traffic to HTTPS and proxy TLS traffic on port 443, using mounted Let's Encrypt
 certificates. DNS, certificate provisioning/renewal, AWS security-group rules, and correct
 deployment mounts must all be in place before sending real credentials.
@@ -575,8 +659,8 @@ proxy/application configuration rather than assumed from a successful HTTPS requ
 
 #### 38. Does R2 access control alone guarantee document isolation?
 
-No. The API also needs ownership checks on every operation. R2 stores original bytes, while
-retrieval uses Milvus metadata. User scoping must be enforced server-side for both; the
+No. The API also needs ownership checks on every operation. Object storage holds original
+bytes, while retrieval uses Milvus or Azure AI Search metadata. User scoping must be enforced server-side for both; the
 current API does not expose a general download endpoint.
 
 ### Deployment, testing, and future work
@@ -592,16 +676,16 @@ ACME challenges, redirects regular HTTP to HTTPS, and keeps streaming responses 
 Local Compose uses port 80 and can optionally run local Milvus. Production layers
 `docker-compose.prod.yml` over the base Compose file, configures Nginx TLS and port 443, and
 uses production environment/secrets and hosted services. Local authentication bypass and
-local database ports must not be copied to production.
+local database ports must not be copied to production. Azure Container Apps has a separate
+manual-only workflow and Bicep foundation; neither has been provisioned or cut over.
 
 #### 41. What does CI/CD do?
 
-The GitHub Actions workflow runs checks and evaluation, builds/publishes the API container
-image with a commit-SHA tag for production, and deploys using explicit Compose configuration.
-The workflow also has branch/environment-specific behavior for the docs and development
-deployment. Be precise about branch triggers, secrets, and runner details by checking the
-current `.github/workflows/ci.yml`; those are operational configuration, not application
-logic.
+The CI workflow runs checks/evaluation and currently deploys `main` to EC2 and `develop` to a
+development runner. A separate manually dispatched workflow uses OIDC to publish a SHA-tagged
+image to ACR, run Azure database migrations, update Container Apps, and check health. It does
+not provision Azure resources or migrate existing data. Be precise about branch triggers and
+required environment variables by checking the workflow files.
 
 #### 42. What do the tests prove?
 
@@ -640,10 +724,10 @@ and consider a constrained answer/validation design.
 
 #### 47. How do you describe observability?
 
-The app emits application logs and can optionally send them to CloudWatch Logs. CloudWatch
-is disabled by default and requires a pre-created log group plus IAM permissions/credentials.
-Ingestion-stage and embedding-batch logs help identify where work stalls, but logs are not
-the same as durable job progress, metrics, tracing, or alerting.
+The app emits structured application logs and can optionally export telemetry through Azure
+Monitor/OpenTelemetry. Stage and embedding-batch events help identify where work stalled, but
+logs are not durable job progress and the code does not automatically provision dashboards or
+alerts. The previous CloudWatch wiring has been replaced in the application.
 
 #### 48. How should partial ingestion be handled?
 
@@ -656,7 +740,9 @@ stages succeed.
 
 Use these as evidence that you understand the system, not as excuses:
 
-1. **No OCR:** scanned PDFs are not reliably searchable.
+1. **Visual analysis is approximate:** scanned PDFs and figures can be processed with an
+   explicit Gemini vision opt-in, but this is not dedicated OCR and visual interpretations
+   can be incomplete or incorrect.
 2. **Volatile jobs:** in-memory queue/status is not restart-safe or shared by multiple API
    replicas.
 3. **Semantic cost:** sentence embeddings add requests before final chunk embeddings.

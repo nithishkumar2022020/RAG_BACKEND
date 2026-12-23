@@ -37,6 +37,14 @@ and what to learn to understand and extend it.
 
     [:octicons-arrow-right-24: Run the evaluation harness](EVALUATION.md)
 
+-   :material-flask-outline: **Research Agent**
+
+    ---
+
+    Follow sources into located evidence, bounded research runs, citations, and reviewed paper drafts.
+
+    [:octicons-arrow-right-24: Explore the research workflow](RESEARCH_AGENT.md)
+
 -   :material-wrench-clock: **Issues and solutions**
 
     ---

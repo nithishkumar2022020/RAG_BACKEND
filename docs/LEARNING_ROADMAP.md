@@ -44,7 +44,8 @@ pipeline; the later sections cover deploying and operating it.
 - [ ] **PDF parsing with PyMuPDF** — Opening PDF bytes, iterating pages, extracting text, and handling unreadable or encrypted documents.
 - [ ] **Page-level metadata** — Keeping page numbers with extracted text so answers can cite their source.
 - [ ] **Text normalization and sentence splitting** — Preparing extracted text for chunking while recognizing that PDF text may have awkward line breaks.
-- [ ] **OCR versus text extraction** — Why scanned/image-only PDFs need optical character recognition, which this project's current extraction path does not provide.
+- [ ] **OCR versus text extraction** — Native text extraction does not OCR scans; this project can optionally use Gemini vision to read/describe rendered PDF pages, which is useful but less reliable than a dedicated OCR pipeline.
+- [ ] **Multimodal document analysis** — Rendering bounded page images, sending them to a vision-capable model, and indexing the resulting page-linked descriptions alongside extracted text.
 - [ ] **Deterministic identifiers** — Creating repeatable chunk IDs from document, page, and chunk position.
 
 ## 4. RAG and language-model concepts
@@ -104,6 +105,7 @@ pipeline; the later sections cover deploying and operating it.
 - [ ] **Local filesystem storage** — Writing files to a directory and the implications of using instance-local storage.
 - [ ] **Object storage concepts** — Buckets, object keys, prefixes, credentials, and durable storage outside an application container.
 - [ ] **Amazon S3 compatibility and Cloudflare R2** — Using Boto3's S3 API against R2's compatible endpoint.
+- [ ] **Azure Blob Storage and managed identity** — Using Azure's Blob SDK, role-based data access, and managed identity instead of embedded keys.
 - [ ] **Vector storage versus document storage** — The project stores original PDF bytes separately from extracted chunks and their vectors.
 - [ ] **Persistence, backup, and recovery** — Why a Docker volume is not itself a backup and how to plan for instance or volume loss.
 
@@ -146,10 +148,10 @@ pipeline; the later sections cover deploying and operating it.
 - [ ] **Docs-as-code and static site generation** — Keeping documentation in versioned Markdown and generating a navigable HTML site with MkDocs Material.
 - [ ] **GitHub Pages publishing** — Building a static site artifact in CI and publishing it with GitHub Actions permissions and environments.
 - [ ] **Workflow triggers and status checks** — Pull-request/push triggers, job names, and making checks required through GitHub branch protection.
-- [ ] **Branch-based continuous deployment (CD)** — Using branch-specific jobs to deploy validated commits to distinct environments.
+- [ ] **Manual Azure deployment workflow** — Using GitHub OIDC to publish an immutable image to ACR, apply database migrations, and update Container Apps only after explicit dispatch.
 - [ ] **GitHub Container Registry (GHCR)** — Publishing Docker images as GitHub packages, managing package visibility/access, and authenticating image pulls.
 - [ ] **GitHub Actions `GITHUB_TOKEN` permissions** — Granting the workflow only the `packages: write` permission needed to publish a container image.
-- [ ] **Container image publishing versus deployment** — Building/tagging/pushing an image is separate from changing the image running on EC2.
+- [ ] **Container image publishing versus deployment** — Building/tagging/pushing an image is separate from changing the image running on EC2 or Container Apps.
 - [ ] **SSH-based CI/CD deployment** — Using a pinned SSH host key and a restricted deployment key to run a release on EC2.
 - [ ] **Immutable image tags** — Deploying a commit-SHA image rather than relying on a mutable `latest` tag.
 - [ ] **GitHub Environments and scoped secrets** — Separating production/development variables and credentials from committed workflow files.
@@ -157,7 +159,10 @@ pipeline; the later sections cover deploying and operating it.
 - [ ] **Git branches, diffs, and staged changes** — Reviewing exactly what a change will include before committing or pushing.
 - [ ] **Reproducible dependency setup** — Installing the same declared project and development dependencies in a clean CI environment.
 
-## 12. AWS EC2 deployment and operations
+## 12. Legacy AWS EC2 deployment and operations
+
+The current `main` branch workflow still deploys to EC2. This section explains the live
+transition path; it is not the Azure target.
 
 - [ ] **EC2 instances and Linux services** — Provisioning the virtual machine that hosts Docker and the Compose services.
 - [ ] **Security groups and network exposure** — Allowing only required inbound traffic; avoid exposing the API or database directly to the public internet.
@@ -169,6 +174,23 @@ pipeline; the later sections cover deploying and operating it.
 - [ ] **Logs, metrics, and alerts** — Tracking application failures, container health, CPU, memory, disk, and provider/API availability.
 - [ ] **Capacity and cost planning** — Estimating memory/CPU needs, storage growth, API quota consumption, and cloud costs.
 - [ ] **Production readiness versus a working demo** — Authentication, HTTPS, backups, monitoring, recovery, and access controls are separate requirements from merely starting the containers.
+
+## 13. Azure migration and cloud operations
+
+- [ ] **Azure Resource Manager and Bicep** — Declaratively creating the cloud foundation and reviewing changes with `what-if`.
+- [ ] **Azure Container Apps** — Running the API, durable research worker, and manual Alembic job as separate container workloads.
+- [ ] **Azure Container Registry** — Publishing commit-SHA images and using managed identities for image pulls.
+- [ ] **Microsoft Entra ID and OIDC federation** — Validating API access tokens and letting GitHub Actions authenticate to Azure without a long-lived client secret.
+- [ ] **Managed identities and Azure RBAC** — Granting the API/worker only the Blob, Search, OpenAI, registry, and Key Vault permissions they need.
+- [ ] **Azure Database for PostgreSQL Flexible Server** — Private VNet connectivity, TLS, schema migration, backups, and worker lease durability.
+- [ ] **Azure AI Search vectors** — Creating vector indexes, matching embedding dimensions, filtering by owner/workspace, and re-embedding when switching model families.
+- [ ] **Azure OpenAI quotas and deployment sizing** — Checking regional model availability, embedding dimensions, tokens, and throughput before selecting capacity.
+- [ ] **Key Vault references and secret rotation** — Supplying database and telemetry secrets to Container Apps without storing them in source control.
+- [ ] **Azure Monitor and OpenTelemetry** — Exporting application traces, logs, and metrics while separating observability from durable job state.
+- [ ] **Object, SQL, and vector migration** — Copying R2 originals, research rows, and re-embedded Milvus text idempotently while retaining source backups.
+- [ ] **Identity-subject mapping and access migration** — Mapping Cognito subjects to Entra subjects from verified account links so existing owner filters continue to protect data.
+- [ ] **Cutover and rollback** — Piloting migration, verifying real access boundaries, keeping the old environment recoverable, and reconciling writes before switching traffic.
+- [ ] **Network isolation and private endpoints** — Reviewing which service endpoints are public, adding private endpoints/firewalls, and protecting public ingress.
 
 ## Concepts added as the project evolves
 

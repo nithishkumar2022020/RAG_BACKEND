@@ -256,6 +256,87 @@ def test_pdf_upload_accepts_semantic_chunking_form_field():
     assert job["status"] == "completed"
 
 
+def test_pdf_upload_can_index_visual_analysis_for_scanned_pages():
+    class VisualRagService:
+        def analyze_pdf_visuals(self, content: bytes) -> list[tuple[int, str]]:
+            assert content.startswith(b"%PDF-")
+            return [(1, "The diagram shows a three-stage workflow.")]
+
+        def ingest(
+            self,
+            document_id: str,
+            filename: str,
+            pages: list[tuple[int, str]],
+            semantic_chunking: bool | None = None,
+        ) -> int:
+            assert pages == [
+                (
+                    1,
+                    "[Visual analysis]\nThe diagram shows a three-stage workflow.",
+                )
+            ]
+            return 1
+
+    document = pymupdf.open()
+    document.new_page()
+    content = document.tobytes()
+    document.close()
+
+    with TemporaryDirectory() as directory:
+        app.dependency_overrides[get_rag_service] = VisualRagService
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            data_dir=Path(directory),
+            document_storage_backend="local",
+            _env_file=None,
+        )
+        try:
+            client = TestClient(app)
+            response = client.post(
+                "/documents",
+                files={"file": ("scanned.pdf", content, "application/pdf")},
+                data={"analyze_visuals": "true", "semantic_chunking": "false"},
+            )
+            assert response.status_code == 202
+            job = wait_for_ingestion(client, response.json()["job_id"])
+        finally:
+            app.dependency_overrides.clear()
+
+    assert job["status"] == "completed"
+
+
+def test_pdf_upload_reports_extracted_text_limit_as_failed_job():
+    class FakeRagService:
+        def ingest(self, *args, **kwargs):
+            raise AssertionError("RAG ingestion must not start for oversized extracted text")
+
+    document = pymupdf.open()
+    document.new_page().insert_text((72, 72), "This text exceeds the configured limit.")
+    content = document.tobytes()
+    document.close()
+
+    with TemporaryDirectory() as directory:
+        app.dependency_overrides[get_rag_service] = FakeRagService
+        app.dependency_overrides[get_settings] = lambda: Settings(
+            data_dir=Path(directory),
+            document_storage_backend="local",
+            max_extracted_characters=4,
+            _env_file=None,
+        )
+        try:
+            client = TestClient(app)
+            response = client.post(
+                "/documents",
+                files={"file": ("notes.pdf", content, "application/pdf")},
+            )
+            assert response.status_code == 202
+            job = wait_for_ingestion(client, response.json()["job_id"])
+        finally:
+            app.dependency_overrides.clear()
+
+    assert job["status"] == "failed"
+    assert "4-character extracted-text limit" in job["detail"]
+
+
 def test_document_ingestion_status_returns_404_for_unknown_job():
     response = TestClient(app).get("/documents/unknown-job")
 

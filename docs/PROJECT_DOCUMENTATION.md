@@ -2,25 +2,32 @@
 
 ## 1. Overview
 
-This project is a FastAPI-based Retrieval-Augmented Generation (RAG) service focused on PDF documents. It allows a user to upload a PDF, extract text page by page, split that text into chunks, embed those chunks with Gemini, store them in Milvus, and then answer natural-language questions grounded in the uploaded document content.
+This project is a FastAPI-based Retrieval-Augmented Generation (RAG) service focused on PDF documents. It allows a user to upload a PDF, extract text page by page, optionally analyze rendered pages, split the resulting text into chunks, embed those chunks, store them with metadata in a vector store, and answer natural-language questions grounded in the uploaded document content. Gemini/Milvus remain available for local and transition use; Azure OpenAI and Azure AI Search are the Azure target.
 
 The implementation follows a practical hybrid retrieval pattern:
 
-- Dense retrieval using vector similarity in Milvus
+- Dense retrieval using vector similarity in Milvus or Azure AI Search
 - Lexical retrieval using BM25 over chunk text
 - Reciprocal Rank Fusion (RRF) to combine both retrieval streams
-- Final answer generation with Gemini using only the retrieved text snippets as source context
+- Final answer generation with Gemini or Azure OpenAI using retrieved text snippets as source context
 
-This project is a FastAPI backend for PDF-based Q&A with Cognito authentication and
-per-user retrieval isolation in production. It can be extended with document lifecycle
+This project is a FastAPI backend for PDF-based Q&A with Cognito or Entra ID authentication
+and per-user retrieval isolation in production. Azure providers are implemented, but production
+provisioning and data cutover are not complete. It can be extended with document lifecycle
 management, persistent job tracking, and front-end integrations. For a beginner-oriented
 walkthrough and interview question bank, see the [interview guide](INTERVIEW_GUIDE.md).
+
+The project now has an additive, bounded research workflow: scholarly source discovery,
+researcher-provided PDFs, safe public/open-access acquisition, located evidence, durable runs,
+hybrid retrieval, citation-validated synthesis, and review-gated paper export. It remains a
+fixed pipeline rather than an unrestricted autonomous agent. See the
+[Research Agent guide](RESEARCH_AGENT.md) for its API and operational details.
 
 ## 2. Current status
 
 The project is in a working MVP state. The implemented features include:
 
-- PDF upload validation and parsing
+- PDF upload validation and parsing, with opt-in Gemini visual analysis for page images
 - Local storage of uploaded original PDFs
 - Text chunking with configurable overlap
 - Embedding generation through Gemini
@@ -28,8 +35,24 @@ The project is in a working MVP state. The implemented features include:
 - Hybrid search with BM25 + vector ranking
 - Answer generation with source citations
 - Health endpoint and FastAPI OpenAPI docs
-- Cognito access-token verification and per-user document/retrieval isolation
+- Cognito and Entra ID access-token verification and per-user document/retrieval isolation
+- Research workspaces and sources with provider/access provenance, page-addressable evidence,
+  SQL-backed runs/events/leases, hybrid retrieval, cited paper drafts, and approval/export APIs
+- OpenAlex, Crossref, arXiv, and optional self-hosted SearXNG metadata discovery
+- SSRF-resistant public page fetching with robots policy, bounded HTML/PDF normalization, and
+  opt-in user PDF visual analysis
+- Separate worker process with run budgets, cancellation, lease renewal/recovery, and
+  Azure Monitor/OpenTelemetry integration
+- Azure OpenAI, Azure AI Search, Blob Storage, Entra ID, Azure Monitor, and PostgreSQL adapters
+- Dry-run-first R2, research SQL, and Milvus migration commands with optional Entra owner mapping
+- Azure Bicep foundation and manual-only Azure Container Apps deployment workflow; no live
+  deployment or data migration has been run
 - Test coverage for ingestion, retrieval, and API contracts
+
+The research workflow is intentionally additive and does not change the existing PDF Q&A
+endpoints. Legacy PDF uploads still use their in-process queue; research runs use separate
+versioned SQL migrations and the dedicated worker. Both workflows can use the same document
+storage adapter, but retain separate source/evidence and retrieval models.
 
 For a chronological troubleshooting record—including symptoms, causes, fixes, verification,
 and remaining deployment tasks—see the [issues and solutions log](ISSUES_AND_SOLUTIONS.md).
@@ -43,6 +66,7 @@ The system is structured as a layered application:
 - Core configuration: environment-driven settings in `app/core/config.py`
 - Domain/service logic: ingestion and question-answer orchestration in `app/services/`
 - Storage adapters: original PDF persistence and vector search storage in `app/stores/`
+- Research API, acquisition, retrieval, leased worker, and paper maker in `app/research/`
 - Deployment: containerized FastAPI service, with optional local Milvus/etcd/MinIO via Docker Compose
 
 High-level flow:
@@ -50,14 +74,19 @@ High-level flow:
 1. A PDF is uploaded via `POST /documents`
 2. The file is checked for extension and size limits
 3. The PDF is parsed with PyMuPDF and text is extracted page by page
-4. Text is chunked into overlapping segments
-5. Each chunk is embedded using Gemini embeddings
-6. Chunks and vectors are inserted into Milvus
-7. User asks a question through `POST /questions`
-8. The question is embedded and searched against Milvus
-9. Chunks are reranked using BM25 + vector fusion
-10. Gemini generates an answer grounded in the matched excerpts
-11. Citations are returned as document and page references
+4. Optionally, pages are rendered as bounded PNG images and Gemini produces visual notes
+5. Text and visual notes are chunked into overlapping segments
+6. Each chunk is embedded using Gemini embeddings
+7. Chunks and vectors are inserted into Milvus
+8. User asks a question through `POST /questions`
+9. The question is embedded and searched against Milvus
+10. Chunks are reranked using BM25 + vector fusion
+11. Gemini generates an answer grounded in the matched excerpts
+12. Citations are returned as document and page references
+
+Research runs follow the separate flow in [RESEARCH_AGENT.md](RESEARCH_AGENT.md): create a
+workspace, discover or upload sources, submit an idempotent bounded run, poll durable events,
+then review the generated citations before exporting.
 
 ## 4. Repository structure
 
@@ -65,8 +94,19 @@ High-level flow:
 .
 ├── app/
 │   ├── core/
-│   │   ├── auth.py                  # Cognito JWT verification
+│   │   ├── auth.py                  # Cognito and Entra JWT verification
 │   │   └── config.py                # Settings and environment configuration
+│   ├── operations/                  # Safe R2/SQL/vector migration utilities
+│   ├── research/
+│   │   ├── routes.py                # Owner-scoped research and paper APIs
+│   │   ├── models.py                # Workspace/source/evidence/run/draft contracts
+│   │   ├── connectors.py            # Scholarly/SearXNG discovery adapters
+│   │   ├── fetcher.py               # SSRF/robots-controlled public page fetcher
+│   │   ├── runner.py                # Bounded acquisition, retrieval, synthesis pipeline
+│   │   ├── worker.py                # Lease heartbeat and durable run processing
+│   │   ├── rendering.py             # Markdown, DOCX, and LaTeX export
+│   │   ├── store.py                 # SQL repository, jobs, citations, and drafts
+│   │   └── migrations/              # Alembic schema history
 │   ├── services/
 │   │   ├── pdf_ingestion.py          # PDF validation, extraction, and chunking
 │   │   ├── rag.py                   # Main orchestration for ingestion and QA
@@ -80,6 +120,7 @@ High-level flow:
 ├── data/                            # Local data directory for uploaded PDFs
 ├── docs/
 │   └── PROJECT_DOCUMENTATION.md     # Project documentation
+├── infra/azure/main.bicep           # Azure service foundation and managed identities
 ├── tests/
 │   ├── test_api.py                  # FastAPI contract tests
 │   ├── test_auth.py                 # Cognito token and access-control tests
@@ -101,29 +142,49 @@ The application settings are defined in `app/core/config.py` and loaded from env
 
 Key settings:
 
-- `GEMINI_API_KEY`: API key for Google GenAI
+- `MODEL_PROVIDER`: `gemini` or `azure_openai`; local default is `gemini`
+- `AZURE_OPENAI_ENDPOINT`, deployment names, and managed identity/API key: Azure OpenAI
+- `GEMINI_API_KEY`: API key for Google GenAI when using Gemini
 - `GEMINI_EMBEDDING_MODEL`: embedding model name, default `gemini-embedding-001`
 - `GEMINI_GENERATION_MODEL`: generation model, default `gemini-2.5-flash`
 - `EMBEDDING_BATCH_SIZE`: texts per embedding request, default `100` (maximum `100`)
 - `EMBEDDING_REQUESTS_PER_MINUTE`: client-side request pacing target, default `30` (maximum `99`)
-- `EMBEDDING_RETRY_ATTEMPTS`: additional retries for Gemini 429 responses, default `3` (maximum `5`)
+- `EMBEDDING_RETRY_ATTEMPTS`: additional retries for provider 429 responses, default `3` (maximum `5`)
 - `EMBEDDING_DIMENSION`: embedding vector size, default `768`
 - `GEMINI_TIMEOUT_MS`: finite timeout for Gemini API calls in milliseconds, default `120000`
+- `VECTOR_STORE_BACKEND`: `milvus` or `azure_ai_search`; local default is `milvus`
+- `AZURE_AI_SEARCH_ENDPOINT`, authentication mode, and document/research index names
 - `MILVUS_URI`: Milvus/Zilliz endpoint; local default is `http://localhost:19530`
 - `MILVUS_TOKEN`: Zilliz Cloud cluster token; leave empty for unauthenticated local Milvus
 - `MILVUS_COLLECTION`: vector collection name, default `rag_chunks_v2`
+- `RESEARCH_MILVUS_COLLECTION`: dense research-evidence collection, default
+  `research_evidence_v1`
+- `RESEARCH_DATABASE_URL`: research API/worker database; local default is SQLite at
+  `data/research.db`, while production requires a remote PostgreSQL URL
+- `RESEARCH_WEB_SEARCH_URL`: optional operator-managed SearXNG JSON API base URL; no hosted or
+  paid search provider is assumed
+- `RESEARCH_WEB_SEARCH_TIMEOUT_SECONDS`: per-request provider timeout, default `10`
+- `RESEARCH_CONTACT_EMAIL`: optional contact address sent to OpenAlex and Crossref
+- `RESEARCH_FETCH_TIMEOUT_SECONDS`, `RESEARCH_FETCH_MAX_DURATION_SECONDS`,
+  `RESEARCH_FETCH_MAX_BYTES`, `RESEARCH_FETCH_MAX_REDIRECTS`,
+  `RESEARCH_FETCH_CONCURRENCY`, `RESEARCH_FETCH_HOST_DELAY_SECONDS`: bounds and pacing for
+  safe public-page acquisition
+- `RESEARCH_MAX_FETCHED_BYTES_PER_RUN`: aggregate page-response byte budget per run, default
+  `10000000`; robots policy responses are separately bounded by the per-fetch limit
 - `APP_ENV`: `development` or `production`; Compose requires this to be explicitly set
-- `COGNITO_AUTH_ENABLED`: enable Cognito access-token validation; required in production
+- `IDENTITY_PROVIDER`: `cognito` or `entra_id`; local default is `cognito`
+- `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`: Entra JWT tenant and audience configuration
+- `COGNITO_AUTH_ENABLED`: enable Cognito access-token validation
 - `COGNITO_REGION`, `COGNITO_USER_POOL_ID`, `COGNITO_APP_CLIENT_ID`: expected Cognito
   identity provider and app client
 - `CORS_ALLOWED_ORIGINS`: explicit browser origins for Flutter Web; wildcard origins are
   rejected
-- `CLOUDWATCH_LOGS_ENABLED`: enable direct CloudWatch Logs delivery; defaults to `false`
-- `CLOUDWATCH_LOG_REGION`: AWS region containing the pre-created log group; required when
-  CloudWatch logging is enabled
-- `CLOUDWATCH_LOG_GROUP`: existing log group name, default `/synqra/api`
+- `AZURE_MONITOR_ENABLED`, `AZURE_MONITOR_CONNECTION_STRING`: opt-in Azure Monitor export;
+  production uses a Key Vault-backed connection string
 - `DATA_DIR`: local storage root, default `data`
-- `DOCUMENT_STORAGE_BACKEND`: `local` or `r2`, default `local`
+- `DOCUMENT_STORAGE_BACKEND`: `local`, `r2`, or `azure_blob`, default `local`
+- `AZURE_STORAGE_ACCOUNT_URL`, `AZURE_STORAGE_CONTAINER`, `AZURE_STORAGE_PREFIX`, and
+  managed identity or connection-string settings for Blob Storage
 - `R2_ACCOUNT_ID`: Cloudflare account ID used to form the R2 S3-compatible endpoint
 - `R2_BUCKET`: R2 bucket name for original uploaded PDFs
 - `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`: R2 S3 API credentials
@@ -140,26 +201,45 @@ Key settings:
 - `MAX_EXTRACTED_CHARACTERS`: extracted-text limit across the PDF, default `500000`
 - `MAX_SEMANTIC_SENTENCES`: sentence limit per page before semantic embedding, default `10000`
 - `MAX_DOCUMENT_CHUNKS`: maximum chunks indexed for one document, default `10000`
+- `MAX_VISUAL_ANALYSIS_PAGES`: maximum rendered pages for opt-in Gemini visual analysis, default `30`
+- `VISUAL_ANALYSIS_MAX_IMAGE_DIMENSION`: maximum rendered image dimension in pixels, default `1600`
 
 The environment file is `.env`, copied from `.env.example` during local setup.
 
+Research tables are managed with Alembic; run `alembic upgrade head` before starting the API
+or worker. Compose runs migrations before the API. The repository scopes workspace and source operations to the verified identity-provider
+subject, validates run evidence and claims on the server, and
+persists drafts in `needs_review` state. Local SQLite is supported for a single local worker;
+production requires remote PostgreSQL for durable leases and safe worker scale-out. Run
+`alembic check` after changing SQLAlchemy models to detect missing migration operations.
+
+Visual analysis is an upload-level opt-in: send `analyze_visuals=true` with the
+`POST /documents` multipart form. It renders every page, sends one image request per page to
+the configured Gemini generation model, and appends concise visual notes to that page's
+searchable text. This can add significant cost and processing time; the page count is bounded
+by `MAX_VISUAL_ANALYSIS_PAGES`, and rendered dimensions are bounded by
+`VISUAL_ANALYSIS_MAX_IMAGE_DIMENSION`. Scanned PDFs can be ingested through this path even
+when native text extraction returns no text, but the capability is not a specialized OCR
+pipeline and its visual interpretations should be validated.
+This approach makes image content searchable through generated text and the existing text
+embeddings; it does not store image vectors or perform direct image-to-image retrieval.
+
 ## 5.1 Authentication and user-data isolation
 
-When authentication is enabled, `POST /documents`, `GET /documents/{job_id}`,
-`POST /questions`, and `POST /questions/stream` require
-`Authorization: Bearer <Cognito access token>`. `GET /health` remains unauthenticated for
-container health checks.
+When authentication is enabled, all document and question routes plus every
+`/api/v1/research` workspace, source, run, event, and draft route require a bearer access token.
+`GET /health` remains unauthenticated for container health checks.
 
-The backend verifies the JWT signature with the configured Cognito user pool JWKS, the exact
-issuer, expiration and issued-at claims, `token_use=access`, and the configured app client ID.
-It does not depend on OAuth scopes or a browser redirect flow. Access tokens obtained through
-Cognito User Pool APIs can therefore be used if they are issued by this same pool and app
-client. The Flutter client must send the **access token**, not an ID token, to both question
-endpoints and document upload/status endpoints.
+`IDENTITY_PROVIDER=cognito` validates the Cognito user-pool JWKS, issuer, token use, and app
+client. `IDENTITY_PROVIDER=entra_id` validates the Entra JWKS, tenant issuer, tenant ID, and
+configured API audience. Clients must send the **access token**, not an ID token. Login and
+password management belong to the identity provider/frontend, not this API.
 
 The verified `sub` claim is the only source of the authenticated user ID. Ingestion stores
 that owner ID on chunks; vector search, lexical candidate selection, whole-document retrieval,
-and ingestion-job status are scoped to it. A supplied `document_id` only narrows the search
+and ingestion-job status are scoped to it. Research workspace and source/run/draft operations
+also use the verified subject; public workspace/run API responses omit the internal owner
+subject. A supplied `document_id` only narrows the search
 within that owner scope and is not an authorization credential. Documents indexed before
 owner metadata was added will not appear for authenticated users and should be re-ingested.
 
@@ -168,8 +248,11 @@ to read or delete those objects. If such endpoints are added, they must enforce 
 server-side rather than relying on an opaque document ID.
 
 Authentication bypass is intended only for local development. Production settings reject
-disabled or incomplete Cognito configuration, Compose requires `APP_ENV` explicitly, and the
-EC2 workflow sets `APP_ENV=production`. Local Nginx exposes HTTP on port 80. The production overlay uses
+disabled or incomplete identity-provider configuration. The existing EC2 workflow sets
+`APP_ENV=production`; the Azure Bicep foundation sets Entra ID for Container Apps. Entra
+subjects are different from Cognito subjects: existing research owners and PDF chunk owners
+must be mapped with the migration utility before identity cutover. Local Nginx exposes HTTP
+on port 80. The production overlay uses
 `nginx/production.conf`, publishes port 443, mounts Let's Encrypt certificate files, redirects
 ordinary HTTP traffic to HTTPS, and proxies HTTPS requests to the API. Real-token testing
 requires valid provisioned certificates, correct DNS and EC2/network configuration, and
@@ -179,23 +262,20 @@ Flutter Web additionally requires `CORS_ALLOWED_ORIGINS` to list its exact HTTPS
 Native Android and iOS clients do not use browser CORS. CORS does not replace authentication
 or TLS.
 
-### CloudWatch Logs
+### Azure Monitor
 
-The application can optionally send structured application events and error logs directly to
-CloudWatch Logs. Set `CLOUDWATCH_LOGS_ENABLED=true`, provide `CLOUDWATCH_LOG_REGION`, and
-pre-create `CLOUDWATCH_LOG_GROUP`. The handler does not create log groups; use a pre-created
-group with the desired retention and encryption settings. On EC2, provide permissions
-through an instance profile/role and the AWS SDK credential chain rather than storing access
-keys in `.env`. Ensure the container can access the approved credential provider (for an EC2
-instance role, verify IMDSv2/container hop-limit configuration). The role needs
-`logs:DescribeLogStreams`, `logs:CreateLogStream`, and `logs:PutLogEvents` for the configured
-group.
+The API and research worker can export traces, logs, and metrics to Application Insights
+through Azure Monitor OpenTelemetry. Set `AZURE_MONITOR_ENABLED=true` and provide
+`AZURE_MONITOR_CONNECTION_STRING`; Azure deployments should resolve this from Key Vault rather
+than committing it. Azure SDK, FastAPI, requests, and urllib instrumentation are configured
+when enabled. Local structured logs remain useful if export is disabled or unavailable.
 
-Logs include ingestion stage starts/completions, elapsed time, extracted page/character
-counts, chunk counts, embedding batch starts/completions, and Milvus insertion timing. If a
-stage or batch has a start event without a corresponding completion event, that is the last
-observed point before it blocked or the process stopped. CloudWatch delivery is asynchronous;
-continue to retain container stdout/stderr for local diagnostics and fallback.
+Ingestion logs include stage starts/completions, elapsed time, extracted page/character counts,
+chunk counts, embedding batch timing, and vector-index operations. A stage or batch with a
+start event and no completion event identifies the last observed processing point, not
+necessarily the root cause. Azure Monitor export is not durable job state and does not create
+dashboards or alerts automatically. The earlier CloudWatch setup is historical and is no
+longer wired into the current application.
 
 ## 6. Runtime dependencies
 
@@ -203,12 +283,17 @@ The project depends on:
 
 - FastAPI for the REST API
 - Uvicorn for ASGI serving
-- Boto3 for the Cloudflare R2 S3-compatible API
-- Watchtower for batched CloudWatch Logs delivery
+- Azure Identity, Azure Storage, Azure AI Search, and Azure Monitor SDKs for Azure adapters
+- Boto3 for the still-supported Cloudflare R2 adapter and migration utility
+- OpenAI SDK for Azure OpenAI deployments
 - PyMuPDF (`pymupdf`) for PDF parsing
 - Google GenAI SDK for Gemini embeddings and answer generation
 - Milvus Python client (`pymilvus`) for vector storage and retrieval
 - Rank-BM25 for lexical scoring
+- SQLAlchemy and Alembic for research persistence and versioned migrations, with psycopg 3 for
+  PostgreSQL deployments
+- dnspython for bounded public DNS resolution during safe page fetching
+- python-docx for DOCX paper export
 - python-multipart for file uploads
 - Pytest and Ruff for testing and linting
 
@@ -239,12 +324,20 @@ build context and is not copied into the image. Local original PDFs are persiste
 `app_data` volume. View logs with `docker compose logs -f api nginx` and stop containers with
 `docker compose down`.
 
+The SQLite research database is stored under the same `/app/data` mount by default. Compose runs
+the `migration` service before starting the API. For a production configuration, set
+`RESEARCH_DATABASE_URL` to a reachable remote PostgreSQL connection URL; production settings
+reject SQLite and local PostgreSQL hosts. Start the bounded research worker with
+`docker compose --profile research up --build -d`; it shares the same migration dependency and
+database settings. SQLite is suitable for the default single local worker only; production
+scale-out requires shared PostgreSQL and Milvus.
+
 The `.env.example` template uses `MILVUS_URI=http://localhost:19530`. For a hosted Zilliz
 endpoint, replace it with the cluster endpoint and set its token. To use the optional local
 Milvus stack from the API container, set `MILVUS_URI=http://milvus:19530` in `.env`, then run:
 
 ```bash
-docker compose --profile local-milvus up --build -d
+docker compose --profile local-milvus --profile research up --build -d
 ```
 
 The `local-milvus` profile starts Milvus with its etcd and MinIO dependencies. The containerized
@@ -252,7 +345,9 @@ API must use the Compose service hostname `milvus`, rather than `localhost`, to 
 
 For non-containerized development, use `.venv/bin/pip install -e '.[dev]'` and
 `.venv/bin/uvicorn app.main:app --reload`. When running the API on the host with local Milvus, use
-`MILVUS_URI=http://localhost:19530`.
+`MILVUS_URI=http://localhost:19530`. Apply research database changes with
+`.venv/bin/alembic upgrade head`; start a local single worker with
+`.venv/bin/python -m app.research.worker` after configuring Gemini and Milvus.
 
 ### 7.3 Running tests
 
@@ -309,6 +404,13 @@ file into its checkout for Compose and removes the copy when deployment complete
 uses Compose project name `rag` to reuse its existing named volumes; newer `develop` deployments
 cancel older in-progress laptop deployments.
 
+The repository also has a separate manual-only Azure workflow. It uses GitHub OIDC to publish
+the commit image to ACR, runs the Azure Container Apps migration job, updates the API/worker,
+and checks the HTTPS health endpoint. It does not run on branch pushes and does not provision
+Azure resources or move application data. The detailed prerequisites and safe cutover process
+are in the [Azure migration guide](AZURE_MIGRATION.md). The EC2 workflow remains active until
+an explicit, verified Azure cutover.
+
 ## 8. Data flow and processing details
 
 ### 8.1 PDF ingestion
@@ -319,11 +421,12 @@ The endpoint:
 
 - accepts a multipart file upload
 - accepts an optional `semantic_chunking` boolean form field to choose semantic or fixed-size chunking for that upload; if omitted, `CHUNKING_STRATEGY` is used
+- accepts an optional `analyze_visuals=true` form field to analyze rendered page images with Gemini
 - validates the filename extension
 - reads raw content up to the configured upload limit
 - queues PDF parsing and embedding in a background worker
 - generates a unique `document_id`
-- saves the original PDF using the configured local or R2 document storage backend in the worker
+- saves the original PDF using the configured local, R2, or Azure Blob storage backend in the worker
 - calls `RagService.ingest()` in the worker
 
 The request returns `202 Accepted` with a `job_id` immediately. Poll
@@ -333,13 +436,27 @@ message. The client should not wait for ingestion to finish as part of the uploa
 The current job queue and statuses are in process memory, limited to one running and one queued
 upload. A process restart loses job statuses and stops in-flight work.
 
-The PDF validation and extraction logic is implemented in `app/services/pdf_ingestion.py`.
+The PDF validation, extraction, and bounded page rendering logic is implemented in
+`app/services/pdf_ingestion.py`.
 Extraction rejects documents over `MAX_PDF_PAGES` before iterating pages and stops once
 `MAX_EXTRACTED_CHARACTERS` is exceeded. Semantic mode rejects an individual page above
 `MAX_SEMANTIC_SENTENCES` before requesting its sentence embeddings; clients can retry that
 upload with fixed-size chunking. Ingestion also rejects documents over `MAX_DOCUMENT_CHUNKS`
 before requesting final chunk embeddings. Configure these ceilings for the available memory,
 Gemini quota, and expected document sizes.
+
+When `analyze_visuals=true`, the worker renders each page within the visual page/dimension
+limits, asks Gemini for a concise visual description, and merges it into the page text before
+chunking and embedding. Visual generation failures fail the ingestion job rather than silently
+indexing an incomplete document.
+
+This is a multimodal evidence slice, not a general research agent. User-provided research PDFs
+can be uploaded into a workspace, and opt-in Gemini visual notes are stored as separately
+identified evidence spans. The research worker can also acquire permitted HTML/plain-text pages
+and provider-designated open-access PDFs. Better structured table/layout extraction, richer
+media evidence, research-specific evaluation, and in-place draft editing remain future work.
+Keep external actions bounded and evaluate citation coverage and factual support before adding
+autonomous actions.
 
 ### 8.2 PDF extraction
 
@@ -352,7 +469,9 @@ Gemini quota, and expected document sizes.
 - extracts text using `page.get_text("text")`
 - returns a list of `(page_number, text)` tuples
 
-This is intentionally strict: only readable, non-password-protected PDFs are accepted.
+This is intentionally strict: only structurally readable, non-password-protected PDFs are
+accepted. A PDF with no extractable text is accepted only when the upload opts into visual
+analysis and Gemini returns searchable page notes.
 
 ### 8.3 Chunking
 
@@ -505,7 +624,8 @@ Behavior:
 
 - rejects non-PDF files
 - rejects files above the configured `MAX_UPLOAD_BYTES`
-- reports password-protected, malformed, or text-empty PDFs as failed ingestion jobs
+- reports password-protected or malformed PDFs as failed ingestion jobs
+- reports text-empty PDFs as failed jobs unless visual analysis is requested and produces notes
 
 ### 9.3 `POST /questions`
 
@@ -556,6 +676,36 @@ data: {"citations":[{"document_id":"...","filename":"example.pdf","page":3}]}
 If a failure occurs after streaming begins, the endpoint emits an `error` event. Use
 `POST /questions` when a standard JSON response and HTTP error status are preferred.
 
+### 9.5 Research Agent and paper APIs
+
+Research endpoints are under `/api/v1/research`; every route other than the unrelated global
+health endpoint requires the configured identity provider's access-token authentication in
+production. Workspaces and runs are scoped to the verified `sub`, not a caller-supplied owner
+ID. Local development uses a fixed local owner when authentication is disabled.
+
+The main sequence is:
+
+1. Create a workspace with `POST /workspaces`.
+2. Add a researcher-provided PDF with `POST /workspaces/{id}/sources/pdf`, or discover metadata
+   with `POST /workspaces/{id}/discover`.
+3. Submit a run with `POST /workspaces/{id}/runs`; use the `Idempotency-Key` header when
+   retrying the same submission.
+4. Poll `GET /runs/{id}` and `GET /runs/{id}/events?after_event_id=N`; request cancellation
+   with `POST /runs/{id}/cancel`.
+5. Read the generated draft, review it through `POST /paper-drafts/{id}/review`, then export
+   only after approval.
+
+Source discovery uses OpenAlex, Crossref, and arXiv; SearXNG is optional and must be
+self-hosted/configured. The worker retrieves scholarly full text only from designated
+open-access URLs, and public web fetching enforces SSRF protections and robots policy.
+Research evidence has source provenance and page/section/character locators. Dense results use
+the separate `RESEARCH_MILVUS_COLLECTION`; lexical search runs over SQL evidence. Synthesis
+claims must cite retrieved evidence IDs and a newly generated draft always starts in
+`needs_review`.
+
+Read the [Research Agent guide](RESEARCH_AGENT.md) for complete request/response details,
+provider behavior, budgets, worker operation, and limitations.
+
 ## 10. Data storage and persistence
 
 ### 10.1 Original documents
@@ -566,13 +716,27 @@ By default, original uploaded PDFs are saved locally to:
 data/documents/
 ```
 
-Set `DOCUMENT_STORAGE_BACKEND=r2` to save original PDFs to Cloudflare R2 through its S3-compatible API. Configure `R2_ACCOUNT_ID`, `R2_BUCKET`, `R2_ACCESS_KEY_ID`, and `R2_SECRET_ACCESS_KEY`; `R2_PREFIX` optionally sets the object-key prefix and defaults to `documents`. An upload with document ID `abc123` is stored under `documents/abc123.pdf` by default. The R2 client uses the account endpoint, `auto` region, and AWS Signature Version 4. Use a bucket-scoped R2 API token and keep its secret out of source control.
+Set `DOCUMENT_STORAGE_BACKEND=r2` for Cloudflare R2 or `azure_blob` for Azure Blob Storage.
+R2 uses its S3-compatible API and bucket-scoped credentials. Azure Blob uses
+`AZURE_STORAGE_ACCOUNT_URL`, `AZURE_STORAGE_CONTAINER`, and `AZURE_STORAGE_PREFIX`, with a
+connection string or managed identity; production should use the Container App's managed
+identity and Blob Data Contributor role. The storage adapter exposes a common `save()` method
+for local disk, R2, and Blob. Original PDF storage and vector storage are separate: only the
+PDF binary goes to object storage, while chunks and embeddings go to Milvus or Azure AI Search.
 
-The storage adapter exposes the same `save()` interface for local and R2 backends. Selecting R2 with incomplete configuration fails the upload explicitly. Original PDF storage and vector storage are separate: only the PDF binary goes to R2, while chunks and embeddings continue to be stored in Milvus.
+Research PDF uploads use the same configured local/R2/Blob adapter, keyed by the research source
+UUID. Their extracted page evidence is stored in the research SQL database and their dense
+vectors are stored in `RESEARCH_MILVUS_COLLECTION`. Research source objects do not currently
+have a download/delete API.
 
 ### 10.2 Vector storage
 
-Milvus stores the chunk vectors and metadata. This keeps the project decoupled from application-local in-memory state and supports later scaling toward an externally managed retrieval layer.
+Milvus or Azure AI Search stores the chunk vectors and metadata. This keeps the project
+decoupled from application-local in-memory state and supports later scaling toward a managed
+retrieval layer.
+
+Research evidence uses a second collection to keep its schema and workspace filters separate
+from PDF-Q&A chunks.
 
 The project README explicitly notes that the API does not keep a durable in-memory corpus and that Milvus may still need a separately hosted endpoint in production or serverless deployments.
 
@@ -583,6 +747,11 @@ The project includes Docker Compose for an optional local Milvus stack:
 - `etcd`
 - `minio`
 - `milvus`
+
+Compose also runs versioned Alembic migrations before the API. The separate research worker is
+available under the `research` profile; the legacy PDF ingestion queue still runs inside the
+API process. Set `RESEARCH_DATABASE_URL` to a remote PostgreSQL database for production and
+worker scale-out.
 
 This stack is enough for local development and experimentation. When using hosted Zilliz Cloud,
 set `MILVUS_URI` to the cluster's public endpoint (including `https://`), `MILVUS_TOKEN` to its
@@ -600,9 +769,9 @@ migrated.
 
 Important deployment considerations:
 
-- the service expects a valid Gemini API key at runtime
-- the service expects a reachable Milvus/Zilliz endpoint and valid credentials when authentication is enabled
-- local file storage is not a production-grade durable solution for all workloads; R2 can be selected for persistent original-file storage
+- the service expects the configured Gemini or Azure OpenAI provider at runtime
+- the service expects the configured Milvus/Zilliz or Azure AI Search endpoint and valid credentials
+- local file storage is not a production-grade durable solution for all workloads; R2 or Azure Blob can be selected for persistent original-file storage
 - R2 credentials must be provisioned separately and scoped to the bucket
 - the project is designed to support cloud deployment with R2-backed documents and remote Milvus hosting
 
@@ -613,7 +782,8 @@ environment configuration, and re-upload documents if switching to a new collect
 
 ## 12. Testing strategy
 
-The repository includes tests for the main components:
+The repository includes tests for the main components, including Azure provider and migration
+adapters:
 
 ### `tests/test_pdf_ingestion.py`
 
@@ -644,6 +814,12 @@ Validates:
 - incomplete R2 credentials are rejected
 - the API contract remains stable while dependency injection is mocked
 
+Research-specific tests cover authenticated workspace scoping, discovery persistence and
+idempotent evidence, PDF/visual evidence upload, run submission/cancellation/events, worker
+pipeline citation validation, lease/job persistence, migration upgrades, safe fetching and
+normalization, and review-gated Markdown/DOCX/LaTeX export. Use the
+[Research Agent guide](RESEARCH_AGENT.md) for the focused test command.
+
 ## 13. Notable implementation decisions
 
 ### 13.1 Why hybrid retrieval?
@@ -656,37 +832,55 @@ The answer endpoint returns page-level citations, which is useful for trust and 
 
 ### 13.3 Why interchangeable document storage?
 
-The storage interface keeps upload handling independent of the storage provider. Local storage remains convenient for development, while the R2 adapter stores originals remotely without changing PDF parsing or indexing.
+The storage interface keeps upload handling independent of the storage provider. Local
+storage remains convenient for development, while R2 and Azure Blob store originals remotely
+without changing PDF parsing or indexing.
 
 ## 14. Limitations and current gaps
 
 This is a useful MVP, but it still has several practical gaps:
 
-- No multi-document collection awareness beyond storing separate document IDs
-- Ingestion-job state is held in process memory and is lost on restart
+- The legacy PDF Q&A path has no multi-document collection object beyond separate document IDs
+- Legacy PDF ingestion-job state is held in process memory and is lost on restart
 - No document download or deletion API
-- R2 objects do not yet have a user-scoped key namespace; no API currently exposes object reads
-- No background job queue for heavy indexing tasks
+- R2 objects are stored under opaque document/source IDs; no API currently exposes object reads
+- Azure infrastructure and adapters are implemented but have not been provisioned or live-tested
+- Azure cutover requires a verified Cognito-to-Entra owner-subject mapping and user account transition
+- The legacy PDF Q&A path has no durable queue or recovery for indexing jobs
 - No PDF metadata indexing beyond textual pages
-- No durable background queue or automatic recovery for jobs interrupted by process restart
 - No model versioning or A/B evaluation harness
 - Nginx rate limits are per-IP and need trusted client-IP handling behind a proxy
+- Research workspace sharing/roles are not exposed; current access is owner-only
+- Research-specific benchmark coverage for discovery, citation correctness, quality, cost, and
+  latency is still needed
+- Paper drafts can be approved/rejected and exported but cannot yet be edited/versioned through
+  an API
+- Public/open-access source acquisition does not replace researcher checks for licensing,
+  rights, source coverage, or scientific quality
 
 ## 15. Suggested next steps
 
 Potential future enhancements:
 
-1. Complete frontend Cognito migration and verify access-token use against the configured app client
-2. Terminate TLS for the API, use an HTTPS endpoint, and restrict direct EC2 ingress
-3. Add persistent document ownership and ingestion-job records
-4. Add owner-checked document deletion, re-indexing, and R2 object lifecycle operations
-5. Improve chunking strategies for tables, headers, and references
-6. Add durable job recovery and incremental ingestion for workloads beyond configured PDF limits
-7. Review rate limits and trusted client-IP handling at the production proxy
-8. Add evaluation tests for answer quality and citation correctness
+1. Provision and validate the Azure foundation, managed identities, and workload quotas in a
+   non-production subscription
+2. Complete verified Entra user linking and migrate Blob objects, research SQL rows, and
+   re-embedded document/research vectors using the [Azure migration guide](AZURE_MIGRATION.md)
+3. Pilot and verify API/worker deployment, database recovery, telemetry, and owner isolation
+   before explicitly switching production traffic from EC2
+4. Add owner-checked document/source download, deletion, and re-indexing operations
+5. Improve extraction for tables, references, and multimodal layouts
+6. Add an offline research benchmark for discovery, retrieval, citation coverage, unsupported
+   claims, worker recovery, cost, and latency
+7. Add paper-draft editing/version history and optional workspace collaboration
+8. Review rate limits, trusted client-IP handling, and network isolation at the production edge
 
 ## 16. Summary
 
-This project is a complete, working MVP for a PDF RAG pipeline using FastAPI, Gemini, and Milvus. It covers the central workflow of ingesting PDFs, transforming them into searchable chunks, retrieving relevant excerpts, and generating grounded question answers with citations.
+This project contains a working PDF RAG pipeline and an additive evidence-first research
+workflow using FastAPI, interchangeable model/vector/storage providers, SQL, and Milvus or
+Azure services. It covers PDF Q&A, scholarly source discovery,
+bounded durable research runs, page/section-addressable evidence, claim-linked paper drafts,
+and review-gated exports.
 
 The codebase is intentionally organized into clear layers to make extension easier, and the current implementation is a strong base for future productionization or expansion into a larger document intelligence platform.
