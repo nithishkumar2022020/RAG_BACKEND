@@ -1,13 +1,27 @@
+# Self-hosted TLS production override (`docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d`).
+# Primary Forever-$0 cloud deployment uses Azure Container Apps + Neon Singapore + Cloudflare R2 (`infra/azure/main.bicep`).
 services:
+  migration:
+    environment:
+      APP_ENV: production
+
+  api:
+    environment:
+      APP_ENV: production
+      WORKER_DISPATCH_MODE: ${WORKER_DISPATCH_MODE:-in_process}
+
+  research-worker:
+    environment:
+      APP_ENV: production
+      WORKER_DISPATCH_MODE: manual_only
+
   nginx:
     ports:
       - "443:443"
-
     volumes:
       - ./nginx/production.conf:/etc/nginx/conf.d/default.conf:ro
       - ./certbot/www:/var/www/certbot:ro
       - /etc/letsencrypt:/etc/letsencrypt:ro
-
     healthcheck:
       test:
         - CMD-SHELL

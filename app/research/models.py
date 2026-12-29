@@ -51,6 +51,7 @@ class PaperOutputFormat(StrEnum):
     MARKDOWN = "markdown"
     DOCX = "docx"
     LATEX = "latex"
+    BIBTEX = "bibtex"
 
 
 class DraftReviewStatus(StrEnum):
@@ -79,6 +80,7 @@ class ResearchWorkspace(ResearchModel):
     owner_sub: str = Field(min_length=1, max_length=255)
     title: str = Field(min_length=1, max_length=300)
     description: str | None = Field(default=None, max_length=4000)
+    is_default_library: bool = False
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
 
     @field_validator("created_at")
@@ -117,6 +119,10 @@ class ResearchSource(ResearchModel):
     access_level: SourceAccessLevel
     license: str | None = Field(default=None, max_length=500)
     content_sha256: str | None = Field(default=None, pattern=r"^[a-fA-F0-9]{64}$")
+    storage_key: str | None = Field(default=None, max_length=1000)
+    ingestion_status: str = Field(default="completed", max_length=40)
+    chunk_count: int = Field(default=0, ge=0)
+    error_detail: str | None = Field(default=None, max_length=2000)
 
     @field_validator("doi")
     @classmethod
@@ -236,6 +242,8 @@ class ResearchRun(ResearchModel):
     max_tool_calls: int = Field(default=20, ge=1, le=100)
     max_runtime_seconds: int = Field(default=600, ge=30, le=3600)
     status: ResearchRunStatus = ResearchRunStatus.QUEUED
+    sub_questions: list[str] = Field(default_factory=list, max_length=20)
+    reflection_rounds: int = Field(default=0, ge=0, le=10)
     cancel_requested_at: datetime | None = None
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
@@ -297,6 +305,15 @@ class ResearchPaperDraft(ResearchModel):
     sections: list[PaperSection] = Field(min_length=1, max_length=100)
     claims: list[ResearchClaim] = Field(default_factory=list, max_length=2000)
     review_status: DraftReviewStatus = DraftReviewStatus.NEEDS_REVIEW
+    version: int = Field(default=1, ge=1)
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+
+    @field_validator("updated_at")
+    @classmethod
+    def require_timezone_aware_updated_at(cls, value: datetime) -> datetime:
+        if value.utcoffset() is None:
+            raise ValueError("updated_at must include a timezone")
+        return value
 
     @model_validator(mode="after")
     def validate_section_claim_references(self) -> "ResearchPaperDraft":

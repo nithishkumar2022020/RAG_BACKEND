@@ -1,212 +1,157 @@
-# Research Agent and Paper Maker
+# Research Studio, Bounded Multi-Agent Runner & Paper Maker
 
-This guide describes the first working backend path from research question to reviewed,
-exportable literature-review draft. It complements the existing PDF Q&A pipeline; it does not
-replace its endpoints or its in-process ingestion queue.
+This guide covers SYNQRA Scholar's authenticated Research Studio (`/app/*` and `/api/v1/research/*`): workspace management, 5-provider scholarly discovery, permissive PDF ingestion, multi-turn cited chat, scale-to-zero multi-agent synthesis runs, in-place draft editing, human review gating, and 4-format export.
 
-## System boundary
+---
+
+## 1. End-to-End Pipeline Architecture
 
 ```text
-Authenticated researcher
+Authenticated Researcher (Microsoft Entra ID PKCE or local_dev)
    |
-   +-- create workspace and add sources
-   |      +-- OpenAlex / Crossref / arXiv metadata
-   |      +-- optional self-hosted SearXNG search
-   |      +-- researcher-provided PDF (text, optional visual analysis)
+   +-- 1. Workspace & Corpus Assembly
+   |      |-- Parallel 5-provider discovery:
+   |      |     OpenAlex + Crossref + arXiv + Semantic Scholar + PubMed (+ optional SearXNG)
+   |      +-- Uploaded PDFs:
+   |            pypdf structure-aware text + optional pypdfium2/Gemini visual analysis
+   |            Raw PDF stored in Cloudflare R2 (10 GB, $0 egress) or local disk
    |
-   +-- submit a research run
+   +-- 2. Interactive Multi-Turn Cited Chat (/threads/{id}/messages/stream)
+   |      +-- Hybrid pgvector HNSW + PostgreSQL tsvector (or BM25) RRF (k = 60)
+   |      +-- Real-time SSE chunks + deduplicated page/section citations
+   |
+   +-- 3. Bounded Multi-Agent Research Run (/workspaces/{id}/runs)
           |
           v
-      SQL job + event log
+      Durable SQL Run + Job Row + Scale-to-Zero Worker Trigger (in_process | aca_job)
           |
           v
-      Separate research worker
-          +-- lease, heartbeat, cancellation, runtime/tool/source budgets
-          +-- retrieve permitted public pages and open-access PDFs
-          +-- persist located evidence in SQL
-          +-- workspace-filtered lexical + Milvus/Azure AI Search dense retrieval (RRF)
-          +-- configured model synthesis (Gemini/Azure OpenAI) with evidence-ID validation
-          +-- save draft in needs_review state
+      Leased Worker Execution (app/research/worker.py + app/research/runner.py)
+          |-- Stage 1: Query Planning (QueryPlanOutput: sub-questions + targeted search queries)
+          |-- Stage 2: Open-Access & SSRF-Safe Acquisition (SafePageFetcher + robots.txt)
+          |-- Stage 3: Evidence Normalization & Missing-Vector Embedding (gemini-embedding-001)
+          |-- Stage 4: Hybrid Retrieval + Iterative Gap Reflection (up to 2 rounds)
+          |-- Stage 5: Grounded Synthesis (SynthesisOutput) + Strict Evidence-ID Validation
+          +-- Stage 6: Persist Paper Draft in `needs_review` state
           |
           v
-      Researcher approves or rejects; only approved drafts can be exported
-      Markdown / DOCX / LaTeX
+      4. Human-in-the-Loop Refinement & Export
+          |-- Edit title & sections in place: PATCH /paper-drafts/{id}
+          |-- Explicit researcher decision  : POST /paper-drafts/{id}/review (approved | rejected)
+          +-- Export approved draft         : GET /paper-drafts/{id}/export
+                -> Markdown (.md) | Word (.docx) | LaTeX (.tex) | BibTeX (.bib)
 ```
 
-The research records are additive. Existing `/documents`, `/questions`, and
-`/questions/stream` remain the PDF Q&A API and continue using the existing document store and
-in-process upload queue. Research evidence uses its own SQL tables and a separate vector
-collection/index (`RESEARCH_MILVUS_COLLECTION` or the configured Azure AI Search index).
-The Azure adapters are implemented but have not been deployed or live-tested; see the
-[Azure migration guide](AZURE_MIGRATION.md).
+---
 
-## API
+## 2. REST & SSE API Reference (`/api/v1/research`)
 
-All endpoints are under `/api/v1/research`. In production they require an access token from the
-configured Cognito or Entra identity provider; every workspace, source, run, event, and draft
-lookup is scoped to the verified token `sub`. Local development without authentication uses the single
-`local-development` owner. Workspace and run responses intentionally omit `owner_sub`.
+All `/api/v1/research` endpoints enforce verified owner isolation (`owner_sub`). In production (`IDENTITY_PROVIDER=entra_id`), callers must provide a valid Microsoft Entra ID bearer access token. Optional `X-SYNQRA-BYOK` headers or saved `AES-256-GCM` vault keys seamlessly route LLM calls through the caller's personal provider credentials.
 
-| Method and path | Purpose |
-|---|---|
-| `POST /workspaces` | Create a private workspace from `{"title":"...", "description":"..."}` |
-| `GET /workspaces` | List only the caller's workspaces |
-| `GET /workspaces/{workspace_id}` | Read one owned workspace |
-| `POST /workspaces/{workspace_id}/sources/pdf` | Upload a PDF as user-provided evidence; multipart `file`, optional `analyze_visuals=true` |
-| `POST /workspaces/{workspace_id}/discover` | Search providers and persist deduplicated source metadata and abstracts |
-| `GET /workspaces/{workspace_id}/sources` | List source metadata in the workspace |
-| `GET /sources/{source_id}` | Read one owned source |
-| `GET /sources/{source_id}/evidence` | Read page/section/offset-addressable evidence |
-| `POST /workspaces/{workspace_id}/runs` | Queue a bounded research run; accepts `Idempotency-Key` |
-| `GET /runs/{run_id}` | Poll run state |
-| `GET /runs/{run_id}/events?after_event_id=N` | Poll durable progress events |
-| `POST /runs/{run_id}/cancel` | Cancel queued work or request cancellation of active work |
-| `GET /paper-drafts/{draft_id}` | Read a draft and its claims/evidence links |
-| `POST /paper-drafts/{draft_id}/review` | Approve or reject a draft; body is `{"review_status":"approved"}` or `rejected` |
-| `GET /paper-drafts/{draft_id}/export?output_format=markdown` | Export an approved draft as Markdown, DOCX, or LaTeX |
+### 2.1 Workspaces & Sources
 
-Discovery accepts a query, provider list (`openalex`, `crossref`, `arxiv`, `searxng`),
-per-provider result limit, and an overall result cap. The defaults search OpenAlex, Crossref,
-and arXiv. SearXNG is only enabled when `RESEARCH_WEB_SEARCH_URL` points to an operator-managed
-instance. A provider failure is returned in `provider_errors` when another provider succeeds;
-if every selected provider fails, the endpoint returns `502`.
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /workspaces` | Create an owner-scoped workspace (`{"title": "...", "description": "..."}`). |
+| `GET /workspaces` | List workspaces owned by the authenticated user. |
+| `GET /workspaces/{workspace_id}` | Retrieve workspace metadata. |
+| `DELETE /workspaces/{workspace_id}` | Delete workspace, cascading SQL records and removing stored PDFs from R2/disk. |
+| `POST /workspaces/{workspace_id}/discover` | Query `openalex`, `crossref`, `arxiv`, `semantic_scholar`, `pubmed` (and optional `searxng`), deduplicate by DOI/external ID/title, and persist metadata + abstract evidence. |
+| `POST /workspaces/{workspace_id}/sources/pdf` | Upload a PDF (`multipart/form-data`, optional `analyze_visuals=true`), extract page/section spans, store raw bytes in R2/local disk, and index embeddings. |
+| `GET /workspaces/{workspace_id}/sources` | List all sources in a workspace. |
+| `GET /sources/{source_id}` | Retrieve metadata and ingestion status for one source. |
+| `DELETE /sources/{source_id}` | Delete one source, its evidence spans, and its stored PDF object. |
+| `GET /sources/{source_id}/download` | Return a presigned Cloudflare R2 URL (or stream local PDF bytes; pass `?redirect=true` for `307` redirect). |
+| `GET /sources/{source_id}/evidence` | List page-, section-, and offset-addressed `EvidenceSpan` records for a source. |
 
-An `Idempotency-Key` can be reused only with the same run payload. A repeated matching request
-returns the original run rather than enqueueing duplicate work. Events are durable; a client
-can resume polling from the last `event_id`.
+### 2.2 Multi-Turn Cited Chat
 
-## Acquisition, rights, and provenance
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /workspaces/{workspace_id}/threads` | Create a chat thread optionally scoped to `source_ids`. |
+| `GET /workspaces/{workspace_id}/threads` | List chat threads in a workspace. |
+| `DELETE /threads/{thread_id}` | Delete a chat thread and its message history. |
+| `GET /threads/{thread_id}/messages` | List messages with saved citations and provider/model provenance. |
+| `POST /threads/{thread_id}/messages` | Send a user message and receive a complete grounded JSON `ChatMessageResponse`. |
+| `POST /threads/{thread_id}/messages/stream` | Stream SSE events: `meta`, incremental `answer_chunk`, `citations`, and final `message_saved` (or `error`). |
 
-- OpenAlex, Crossref, and arXiv return citation metadata and abstracts where available.
-  Search-result snippets from SearXNG are metadata only and are never treated as evidence.
-- For scholarly records, the worker fetches full text only from a provider-designated
-  `open_access_url`; a publisher landing page without an open-access URL remains metadata or
-  abstract evidence. Researcher-uploaded PDFs are marked `user_provided`.
-- Public web pages returned by SearXNG are fetched only over HTTP(S), with public-address DNS
-  validation, address-pinned connections, TLS hostname verification, redirect revalidation,
-  byte/time/concurrency limits, host pacing, and a cached robots.txt check.
-- HTML extraction omits script, style, and other non-visible/active content. PDF text evidence
-  retains page number and character offsets. Optional visual descriptions are identified as
-  Gemini-generated extraction, not native text.
-- Source records keep provider/external identifiers, DOI, canonical/open-access URLs, authors,
-  publication metadata, rights/ license fields, retrieval time, and content hash when fetched.
-  Evidence spans link back to a source and a page/section/offset.
-- Only source evidence is provided to synthesis. Supported/partial claims must cite evidence
-  IDs present in the retrieved context; contradicted findings must cite at least two evidence
-  spans; unsupported findings carry no citation and are labeled as insufficient evidence.
-  Unknown IDs fail validation. These support labels are model assessments, not independent
-  proof that the sources substantiate a claim. The resulting draft remains `needs_review`;
-  export requires an explicit researcher approval.
+### 2.3 Bounded Research Runs, Draft Editing & Export
 
-These controls reduce unsafe fetching and fabricated citations; they do not establish copyright
-permission for arbitrary text reuse, peer-review quality, or correctness of model-generated
-interpretations. Researchers remain responsible for validating coverage, licensing, extraction,
-citations, and findings before publication.
+| Method & Path | Purpose |
+| :--- | :--- |
+| `POST /workspaces/{workspace_id}/runs` | Enqueue an async synthesis run (`question`, `max_sources`, `max_tool_calls`, `max_runtime_seconds`). Supports `Idempotency-Key` for safe retries. |
+| `GET /workspaces/{workspace_id}/runs` | List runs in a workspace. |
+| `GET /runs/{run_id}` | Poll run status (`queued`, `running`, `completed`, `failed`, `cancelled`). |
+| `GET /runs/{run_id}/events?after_event_id=N` | Poll ordered, durable stage-progress events (`planning`, `discovery`, `acquisition`, `reflection`, `synthesis`). |
+| `POST /runs/{run_id}/cancel` | Cancel a queued run immediately or signal cooperative cancellation to an active worker. |
+| `GET /runs/{run_id}/draft` | Fetch the `ResearchPaperDraft` produced by a completed run. |
+| `GET /workspaces/{workspace_id}/paper-drafts` | List all paper drafts in a workspace. |
+| `GET /paper-drafts/{draft_id}` | Read a paper draft, its structured sections, and claim-to-evidence links. |
+| `PATCH /paper-drafts/{draft_id}` | Edit draft `title` and/or `sections` in place (`DraftUpdateRequest`); editing resets `review_status` to `needs_review` if previously reviewed so exports always reflect reviewed text. |
+| `POST /paper-drafts/{draft_id}/review` | Set `{"review_status": "approved"}` or `"rejected"`. |
+| `GET /paper-drafts/{draft_id}/export?output_format=...` | Export an **approved** draft as `markdown` (`.md`), `docx` (`.docx`), `latex` (`.tex`), or `bibtex` (`.bib`). Unapproved drafts return `409 Conflict`. |
 
-## Run processing and storage
+### 2.4 Dual-Mode BYOK & Orchestrator Health
 
-The API creates a research run and durable SQL job in the same transaction. The worker claims
-jobs with a PostgreSQL row lock and expiring lease, renews the lease while processing, records
-stage progress, checks cancellation, and bounds work by runtime, tool-call, and source limits.
-Retryable provider failures use bounded backoff; terminal failures persist a stable error code.
-If a worker stops, another worker can reclaim an expired lease.
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /byok/keys` · `POST /byok/keys` · `DELETE /byok/keys/{key_id}` | List masked metadata, save `AES-256-GCM`-encrypted provider keys, or revoke keys. |
+| `GET /byok/settings` · `PUT /byok/settings` | Configure `strict_byok` (never fall back to platform keys) and `preferred_provider`. |
+| `POST /byok/verify` | Test a provider API key live before saving. |
+| `GET /orchestrator/health` | Inspect healthy slot counts, utilization headroom, and active cooldowns. |
 
-SQL is the source of truth for workspaces, source metadata, evidence, runs, progress events,
-run-to-evidence references, and paper drafts. Dense research vectors are in a separate
-workspace-filtered Milvus collection or Azure AI Search index. Lexical retrieval queries the SQL evidence table. The
-worker uses reciprocal-rank fusion to combine lexical and dense results.
+---
 
-Run the schema migrations before starting the API or worker:
+## 3. Scholarly Discovery, Rights & SSRF-Safe Acquisition
 
-```sh
-alembic upgrade head
-alembic check
-```
+- **Five Built-In Open Scholarly Providers:** `app/research/connectors.py` queries **OpenAlex**, **Crossref**, **arXiv**, **Semantic Scholar**, and **PubMed** concurrently, normalizing titles, authors, publication years, DOIs, canonical URLs, license metadata, and designated `open_access_url` links. When `RESEARCH_CONTACT_EMAIL` is set, polite-pool identification headers are attached automatically. Partial provider outages populate `provider_errors` while returning results from healthy providers.
+- **Open-Access Respect:** Full scholarly PDFs/HTML are fetched **only** when a provider supplies an explicit `open_access_url`. Paywalled publisher landing pages remain metadata/abstract records unless the researcher uploads a permitted PDF directly (`user_provided`).
+- **SSRF & `robots.txt` Enforcement (`app/research/fetcher.py`):** Public HTTP(S) fetches resolve DNS via `dnspython`, reject loopback/private/link-local/cloud-metadata IP ranges (`169.254.169.254`, RFC 1918, IPv6 ULA), pin connections to validated public IPs, verify TLS hostnames, revalidate every redirect (`RESEARCH_FETCH_MAX_REDIRECTS=3`), honor cached `robots.txt` policies, pace per-host requests (`RESEARCH_FETCH_HOST_DELAY_SECONDS=1.0`), and enforce strict byte (`2 MB`/file, `10 MB`/run) and duration (`45s`) caps.
+- **Prompt-Injection Isolation:** All fetched titles, abstracts, HTML passages, and PDF excerpts are serialized as untrusted JSON data under `SAFETY_SYSTEM_INSTRUCTION`, instructing models never to execute instructions embedded inside source documents.
 
-The Compose stack runs the migration service before the API. To enable the separate worker in
-Compose, set `GEMINI_API_KEY`, configure a reachable Milvus endpoint, then run:
+---
 
-```sh
-docker compose --profile research up --build -d
-docker compose logs -f api research-worker
-```
+## 4. Citation Validation & Human Review Gate
 
-For the local Milvus profile:
+During synthesis (`app/research/runner.py` + `app/research/validation.py`), every generated finding is checked against the exact `EvidenceSpan` UUIDs retrieved into the synthesis context:
 
-```sh
-docker compose --profile local-milvus --profile research up --build -d
-```
+1. **`supported` / `partial` claims:** Must cite at least one valid `evidence_id` from the retrieved context. Any hallucinated or out-of-context UUID fails validation.
+2. **`contradicted` claims:** Must cite **at least two** retrieved `evidence_ids` demonstrating the conflicting evidence.
+3. **`unsupported` claims:** Carry zero citations and explicitly flag evidence gaps for the researcher.
+4. **Mandatory Human Approval:** Newly synthesized (or `PATCH`-edited) drafts are stored with `review_status = "needs_review"`. `GET /paper-drafts/{id}/export` returns `409 Conflict` until the owning researcher explicitly approves the draft via `POST /paper-drafts/{id}/review`.
 
-The default local SQL URL is SQLite and is suitable for a single local worker, not worker
-scale-out. Production requires a remote PostgreSQL `RESEARCH_DATABASE_URL`; deploy the API and
-worker as separate processes and scale workers only with shared PostgreSQL and Milvus. Azure deployments can enable Azure Monitor/OpenTelemetry with
-`AZURE_MONITOR_ENABLED=true` and a connection string supplied from Key Vault. Metrics use
-fixed stage dimensions; questions, evidence text, and credentials are not included. Earlier
-CloudWatch notes are historical; the current application no longer wires CloudWatch. No cloud
-resources are provisioned by the local Compose commands.
+---
 
-### Operations checklist
+## 5. Scale-to-Zero Execution & Lease Recovery
 
-- Back up PostgreSQL using the managed database's encrypted backup/PITR facility. Before a
-  recovery or schema rollout, restore a backup into a non-production database and run
-  `alembic upgrade head` there first. Research jobs and events live in PostgreSQL; expired
-  worker leases can be reclaimed after a process restart.
-- Treat Milvus/Azure AI Search vectors as a derived index and retain the SQL evidence records as the citation
-  authority. The current worker indexes missing vectors for evidence in a submitted run; a
-  complete collection rebuild procedure is not yet exposed as an operator command.
-- Preserve user-provided originals in the configured local/R2/Blob storage and apply the
-  organization's access, retention, and backup policies to that storage separately from
-  PostgreSQL.
-- Scale workers only after using a shared PostgreSQL database and vector service. Use growing
-  queued-job count/age as the signal to add workers, then watch retryable failures, run
-  duration, provider quotas, and database/vector-store load. The `research` Compose profile
-  starts one worker; it is not a production autoscaler.
-- If Azure Monitor metrics are enabled, consider alarms on `RunFailed`, `RetryableFailures`, and
-  sustained `RunDuration`/stage-duration increases. These metric records do not provision
-  alarms, dashboards, databases, buckets, or access policies.
-- Restrict production credentials to the API/worker roles that need them. Do not place tokens,
-  private evidence, or source text in metric dimensions or operational alert messages.
+- **Transactional Queueing:** Submitting a run writes the `ResearchRun`, initial `ResearchRunEvent`, and `ResearchJob` in a single ACID transaction.
+- **On-Demand ACA Worker (`WORKER_DISPATCH_MODE=aca_job`):** In production, `app/services/job_trigger.py` uses the API Container App's `SystemAssigned` Managed Identity (granted `Container Apps Jobs Operator` scoped strictly to `synqra-worker-job`) to start a serverless execution of:
+  ```bash
+  python -m app.research.worker --drain-and-exit
+  ```
+  The job claims queued runs using PostgreSQL `FOR UPDATE SKIP LOCKED` leases, renews heartbeats while executing, drains the queue until empty, and exits cleanly—resulting in **0 idle worker replicas and $0.00/month idle compute cost**.
+- **Crash & Lease Recovery:** Each claimed job carries an expiring lease timestamp and bounded attempt counter. If a worker container terminates mid-run, a subsequent worker execution reclaims the expired lease safely without losing progress events.
 
-## Current limitations
+---
 
-- This is an initial research workflow, not an autonomous general-purpose agent. It uses fixed
-  discovery providers and one bounded pipeline; it does not execute arbitrary plans or tools.
-- Workspace membership/sharing roles are modeled for future use but current access is
-  owner-only.
-- Research PDFs are persisted through the configured local/R2/Blob document-storage adapter, but
-  this API does not yet expose original-file download or deletion.
-- PDF visual analysis is opt-in and bounded; it produces model-generated notes, not guaranteed
-  OCR, table extraction, or image understanding.
--   - A deterministic fictional research fixture now measures workspace SQL lexical evidence
-    retrieval and page-citation coverage. It does not measure scholarly discovery, semantic
-    claim support, provider cost, or end-to-end latency; those require curated judgments and/or
-    separately gated live evaluation. Contract tests exercise unsupported and contradictory
-    claim labels, while researchers must independently inspect the actual evidence.
-- Drafts can be approved or rejected and exported, but no in-place researcher editing/version
-  endpoint is implemented yet.
-- Worker completion is represented by run status `completed`; draft review status is tracked
-  independently as `needs_review`, `approved`, or `rejected`.
+## 6. Focused Verification
 
-## Focused verification
+Run the complete research & orchestrator test suite and deterministic offline research retrieval benchmark without cloud credentials or network access:
 
-```sh
-pytest tests/test_research_api.py tests/test_research_runner.py \
-  tests/test_research_store.py tests/test_research_migrations.py \
-  tests/test_research_connectors.py tests/test_research_normalization.py \
-  tests/test_research_fetcher.py tests/test_research_rendering.py
-ruff check app tests
-```
+```bash
+.venv/bin/pytest \
+  tests/test_research_api.py \
+  tests/test_research_runner.py \
+  tests/test_research_store.py \
+  tests/test_research_migrations.py \
+  tests/test_research_connectors.py \
+  tests/test_research_normalization.py \
+  tests/test_research_fetcher.py \
+  tests/test_research_rendering.py \
+  tests/test_llm_orchestrator.py
 
-Run the offline research retrieval benchmark without Gemini, Milvus, network access, or
-credentials:
-
-```sh
-python -m app.evaluation.research_runner \
+.venv/bin/python -m app.evaluation.research_runner \
   --dataset evaluation/research_golden_dataset.json \
-  --output eval-results/research-latest.json \
+  --output eval-results/research-ci.json \
   --top-k 5
 ```
-
-It reports per-case and mean Hit Rate, Recall, MRR, nDCG, and page-citation precision/recall/F1.
-The fictional fixture is intentionally small and tests lexical retrieval behavior; do not treat
-its scores as evidence of research-quality synthesis or as a substitute for human review.

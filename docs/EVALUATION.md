@@ -1,174 +1,127 @@
-# RAG Evaluation Guide
+# RAG & Research Retrieval Evaluation Guide
 
-The evaluation harness checks whether retrieval and answer-generation changes improve the
-project's results. It has two modes:
+SYNQRA Scholar ships two deterministic, network-free evaluation harnesses that run automatically in GitHub Actions CI (`backend-checks`), alongside an opt-in live evaluation mode for end-to-end provider testing:
 
-- **Offline** is deterministic and is the default. It runs with the fictional fixture vectors
-  and existing hybrid retrieval code; it does not call Gemini, Milvus, or the network.
-- **Live** explicitly calls Gemini and Milvus using the local environment configuration. It
-  indexes only the fictional fixture corpus into a temporary collection, evaluates answers,
-  and removes the collection afterward.
+1. **Hybrid RAG Evaluator (`python -m app.evaluation`):** Evaluates dense + lexical Reciprocal Rank Fusion (`app/services/retrieval.py`) and page-citation accuracy against `evaluation/golden_dataset.json` and compares results to `evaluation/baseline.json`.
+2. **Research Evidence Retrieval Evaluator (`python -m app.evaluation.research_runner`):** Evaluates owner-scoped SQL lexical evidence search (`ResearchRepository.search_evidence_lexically`) and source/page citation coverage against `evaluation/research_golden_dataset.json`.
 
-## Run offline
+---
 
-Install the project's normal development dependencies, then run:
+## 1. Offline CI Benchmarks (Zero Network / Zero Cost)
 
-```sh
-python -m app.evaluation --mode offline
+Install development dependencies (`python -m pip install -e ".[dev]"`), then run both offline benchmarks locally:
+
+```bash
+# 1. Hybrid RAG retrieval + citation regression check against checked-in baseline
+python -m app.evaluation \
+  --mode offline \
+  --output eval-results/ci.json \
+  --compare evaluation/baseline.json
+
+# 2. Research workspace SQL lexical retrieval + citation benchmark
+python -m app.evaluation.research_runner \
+  --dataset evaluation/research_golden_dataset.json \
+  --output eval-results/research-ci.json
 ```
 
-The default report is `eval-results/latest.json`; this directory is ignored by Git. CI runs
-this offline evaluator for each validated branch and does not need API credentials.
+Both commands execute in under two seconds, require zero cloud credentials or external databases, and write structured JSON reports to `eval-results/` (gitignored).
 
-Change retrieval parameters when comparing algorithm settings:
+### Sweep Retrieval Hyperparameters Offline
 
-```sh
-python -m app.evaluation --mode offline \
+Compare candidate pool sizes, `top-k` cutoffs, and RRF constants (`rrf_k`):
+
+```bash
+python -m app.evaluation \
+  --mode offline \
   --candidates 20 \
   --top-k 5 \
   --rrf-k 60 \
-  --output eval-results/current.json
-```
-
-The checked-in `evaluation/baseline.json` is the initial offline baseline. Compare a later
-run against it:
-
-```sh
-python -m app.evaluation --mode offline \
-  --output eval-results/current.json \
+  --output eval-results/experiment.json \
   --compare evaluation/baseline.json
 ```
 
-Positive deltas mean the metric increased; whether that is better depends on the metric.
-For example, higher retrieval recall and citation recall are generally desirable. A strict
-offline report is repeatable except for timestamp and Git commit metadata. Comparisons require
-matching evaluator mode, dataset, and `--top-k` cutoff; retrieval settings such as candidate
-count and RRF constant may differ intentionally.
+> **Baseline compatibility rule:** `--compare` verifies that `schema_version`, `mode`, `dataset`, and `cutoff` (`--top-k`) match between the baseline and current run before computing metric deltas, while allowing `--candidates` and `--rrf-k` to vary intentionally during tuning experiments.
 
-## Run live
+---
 
-Live evaluation requires the same Gemini and Milvus configuration as the application:
+## 2. Live End-to-End Evaluation (Opt-In)
 
-```sh
+While offline mode uses deterministic fixture vectors to verify retrieval and fusion logic without spending API quota, `--mode live` exercises real embedding (`gemini-embedding-001`), chunking (`structure`, `semantic`, or `fixed`), unified database indexing, answer generation, and optional LLM-as-judge scoring:
+
+```bash
+# Standard live run (requires GEMINI_API_KEYS or GEMINI_API_KEY in .env)
 python -m app.evaluation --mode live --output eval-results/live.json
+
+# Live run with 1-5 faithfulness & relevance LLM judge scoring
+python -m app.evaluation --mode live --judge --output eval-results/live-judged.json
 ```
 
-Each run generates an unpredictable collection name with the `rag_eval_` prefix. The
-evaluator refuses names that do not match that format, refuses to use the configured
-application collection, and drops the temporary collection after the run. Only the invented
-fixture corpus is indexed. The live run can consume embedding and generation quota.
+Live runs isolate synthetic evaluation fixtures in an ephemeral evaluation workspace/database scope and clean up temporary state automatically upon completion without touching user workspaces. Live reports record model configuration and stage latencies (`fixture_ingestion`, `retrieval`, `generation`) while omitting API keys and database URLs.
 
-Add model-based scoring only when desired:
+---
 
-```sh
-python -m app.evaluation --mode live --judge \
-  --output eval-results/live-judged.json
-```
+## 3. Metrics Reference
 
-The judge makes an additional Gemini request per case and returns scores from 1 to 5 for
-faithfulness and relevance. Treat these as model estimates, not deterministic ground truth.
-The live report includes timing and model configuration, but excludes credentials and the
-Milvus URI.
+### 3.1 Retrieval Quality (`app/evaluation/metrics.py`)
 
-## Metrics
+Ground truth is annotated at the `(document_id, page)` or `evidence_key` level with graded relevance $r \in \{0, 1, 2, 3\}$ so chunking changes can be compared fairly even when chunk boundaries shift:
 
-### Retrieval
+- **Hit Rate@K:** Fraction of evaluation queries where at least one relevant item ($r > 0$) appears in the top $K$.
+- **Recall@K:** Ratio of relevant items retrieved in the top $K$ to all relevant items annotated for the query.
+- **MRR@K (Mean Reciprocal Rank):** Mean of $1 / \text{rank}_1$ for the highest-ranked relevant item within cutoff $K$.
+- **nDCG@K (Normalized Discounted Cumulative Gain):** Graded ranking metric rewarding placing $r = 3$ evidence ahead of $r = 1$ evidence:
+  $$\text{DCG}@K = \sum_{i=1}^{K} \frac{2^{r_i} - 1}{\log_2(i + 1)}, \qquad \text{nDCG}@K = \frac{\text{DCG}@K}{\text{IDCG}@K}$$
 
-- **Hit Rate@K**: fraction of questions where at least one relevant page appears in the top K.
-- **Recall@K**: relevant pages retrieved divided by all relevant pages annotated for the case.
-- **MRR@K**: reciprocal rank of the first relevant page, averaged across questions.
-- **nDCG@K**: ranking quality using graded relevance labels; highly relevant pages contribute
-  more gain than partially relevant pages.
+### 3.2 Hybrid Ranking Mechanics (`app/services/retrieval.py`)
 
-The golden set labels relevance from 0 to 3, with 0 implicit for unlisted pages. Ground truth
-is page-level so the same cases can evaluate different chunking strategies even when chunk
-IDs change.
+`hybrid_search()` fuses the top `candidates` dense results and top `candidates` lexical results using Reciprocal Rank Fusion:
 
-### Answers and citations
+$$\text{RRF}(d) = \sum_{m \in \{\text{dense}, \text{lexical}\}} \frac{1}{\text{rrf\_k} + \text{rank}_m(d)}$$
 
-- **Answer token precision/recall/F1**: normalized token overlap between a live answer and its
-  curated reference answer. This is a simple, explainable signal, not a complete semantic
-  correctness measure.
-- **Citation precision/recall/F1**: compares the response's cited document/page pairs with the
-  expected supporting pages in the golden case.
-- **LLM judge scores**: optional 1–5 faithfulness and relevance estimates from Gemini.
+Candidates are ordered by:
 
-### Timing
+1. **Primary:** RRF score (`rrf_k = 60` default), rewarding passages surfaced by both semantic and lexical signals.
+2. **Secondary tie-breaker:** Normalized BM25 lexical score (`0.0..1.0`), breaking equal-rank RRF ties in favor of exact terminology matches.
+3. **Tertiary tie-breaker:** Dense semantic rank, followed by deterministic first-seen order.
 
-Live case reports include retrieval and generation seconds. The aggregate run timings include
-fixture ingestion and the overall live run. Timing depends on provider/network load and should
-not be treated as deterministic.
+### 3.3 Grounding, Citations & Answer Quality
 
-## Golden dataset
+- **Citation Precision / Recall / F1:** Compares deduplicated `(document_id, page)` pairs emitted by `citations_for()` against curated `expected_citations`.
+- **Answer Token Precision / Recall / F1 (Live Mode):** Normalized word-level overlap against `reference_answer`—a fast lexical sanity signal rather than a semantic equivalence proof.
+- **LLM Judge Faithfulness & Relevance (Live `--judge` Mode):** Temperature-`0` structured JSON evaluation (`1..5` integer scale) treating retrieved excerpts strictly as untrusted data.
 
-Edit [`evaluation/golden_dataset.json`](https://github.com/nithishkumar2022020/RAG_BACKEND/blob/main/evaluation/golden_dataset.json) to add cases.
-Use invented example content only. Each document has a stable fixture ID, filename, and
-page-level text. Offline mode additionally uses fixed vectors for predictable dense ranking;
-live mode ignores those fixture vectors and generates embeddings.
+---
 
-### Current fixture set
+## 4. Checked-In Golden Datasets & Baselines
 
-The checked-in dataset contains **2 fictional documents**, represented by **5 page-level
-text fixtures**, and **6 questions**:
+### 4.1 RAG Golden Dataset (`evaluation/golden_dataset.json`)
 
-| Fixture document | Pages | Topics |
-|---|---:|---|
-| `aurora_forge_operations.pdf` | 3 | Solar generation, rainwater use, and battery temperature safety. |
-| `northstar_clinic_guide.pdf` | 2 | New-patient appointments, first-visit requirements, and weekday opening hours. |
+Contains synthetic, non-proprietary fixtures testing single-document fact lookup, numerical extraction, safety thresholds, and cross-document boundary isolation (for example, `aurora_forge_operations.pdf` and `northstar_clinic_guide.pdf`).
 
-The questions test solar output, rainwater use, battery over-temperature response, what a new
-patient should bring, weekday opening time, and which document describes new-patient
-appointments. Five cases target a fact in one document; the last checks selection across both
-documents.
+Checked-in `evaluation/baseline.json` (`cutoff = 5`, `candidates = 20`, `rrf_k = 60`):
 
-Each case includes the allowed document IDs, a fixed query vector for deterministic offline
-dense ranking, one or more graded relevant pages (relevance 1–3), a reference answer, and
-expected citation page pairs. The fixed vectors are test fixtures, not production embeddings.
-Offline mode evaluates retrieval and citations only—it does not generate or score answer
-text. Live mode additionally compares generated answer tokens with the reference.
+| Metric | Baseline | Notes |
+| :--- | ---: | :--- |
+| **Hit Rate@5** | `1.000` | Every case surfaces relevant evidence in top 5 |
+| **Recall@5** | `1.000` | 100% relevant-page recall across fixture cases |
+| **MRR@5** | `0.917` | Primary supporting page ranked `#1` on almost all queries |
+| **nDCG@5** | `0.938` | High graded ranking fidelity |
+| **Citation Recall** | `1.000` | Expected source pages are always cited |
+| **Citation Precision / F1** | `0.367` / `0.528` | Conservative because `top_k = 5` retrieves neighbor pages alongside single-page gold labels |
 
-### Initial offline baseline
+### 4.2 Research Golden Dataset (`evaluation/research_golden_dataset.json`)
 
-The checked-in baseline uses **top K = 5**, **20 candidates**, and **RRF K = 60**:
+Exercises multi-source workspace isolation (`scholarly_record` abstracts + `uploaded_pdf` field protocols) across invented coastal-marsh carbon, soil-core replication, and urban-pollinator cases, achieving `1.000` Hit Rate, Recall, MRR, nDCG, and Citation Recall in CI.
 
-| Metric | Baseline |
-|---|---:|
-| Hit Rate@5 | 1.000 |
-| Recall@5 | 1.000 |
-| MRR@5 | 0.917 |
-| nDCG@5 | 0.938 |
-| Citation precision | 0.367 |
-| Citation recall | 1.000 |
-| Citation F1 | 0.528 |
+---
 
-This is a small synthetic starter set, not a production-quality target. Citation precision/F1
-is especially conservative because extra retrieved pages can be cited even when only one page
-is annotated as expected. Check per-case results and the quality of gold labels before
-interpreting aggregate changes or updating the baseline.
+## 5. Adding New Adversarial & Regression Cases
 
-## Evaluator tests
+When extending [`evaluation/golden_dataset.json`](https://github.com/nithishkumar2022020/RAG_BACKEND/blob/main/evaluation/golden_dataset.json) or [`evaluation/research_golden_dataset.json`](https://github.com/nithishkumar2022020/RAG_BACKEND/blob/main/evaluation/research_golden_dataset.json):
 
-The focused suite in [`tests/test_evaluation.py`](https://github.com/nithishkumar2022020/RAG_BACKEND/blob/main/tests/test_evaluation.py)
-currently contains **11 tests**. It checks retrieval and citation/token metric calculations,
-metric aggregation, deterministic coverage of all six offline cases, report metadata and the
-absence of cloud-client construction in offline mode, live-mode credential and collection
-safeguards, rejection of an empty dataset, and baseline delta/cutoff compatibility behavior.
-The last focused run completed with **11 passed**. CI runs the offline evaluation against the
-checked-in baseline; no live Gemini or Milvus calls are made by that evaluation check.
-
-Each case should include:
-
-- a unique `id` and representative question
-- allowed `document_ids`
-- offline `query_vector` with the same dimension as page vectors
-- one or more `relevant_pages`, each with a graded relevance from 1 to 3
-- a concise reference answer
-- expected citation document/page pairs
-
-Add cases for direct factual questions, paraphrases, multiple documents, missing facts, and
-the behavior being changed. A metric only reflects the quality and coverage of its human-made
-gold labels.
-
-Do not add real uploaded PDFs, secrets, personal information, or provider responses containing
-sensitive data. Generated reports are ignored by Git by default; review them before explicitly
-saving a baseline.
+- Use **invented, non-confidential content only**—never commit copyrighted PDFs, user uploads, or credentials.
+- Include direct keyword lookups, semantic paraphrases, multi-document distractors, and abstention/boundary cases.
+- Verify evaluator unit tests before updating any baseline:
+  ```bash
+  .venv/bin/pytest tests/test_evaluation.py tests/test_retrieval.py
+  ```

@@ -54,6 +54,7 @@ def bootstrap() -> None:
                 )
             )
 
+        cursor.execute("CREATE EXTENSION IF NOT EXISTS vector")
         cursor.execute(
             sql.SQL("GRANT USAGE, CREATE ON SCHEMA public TO {}").format(
                 sql.Identifier(migrator.username)

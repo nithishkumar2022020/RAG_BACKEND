@@ -1,8 +1,10 @@
 import json
+import re
 import ssl
 import time
 import urllib.error
 import urllib.request
+import zlib
 from collections import OrderedDict
 from collections.abc import Callable
 from datetime import date, datetime
@@ -14,6 +16,7 @@ from xml.etree import ElementTree
 
 from app.research.models import (
     ResearchAuthor,
+    ResearchSource,
     ResearchSourceKind,
     SourceAccessLevel,
     SourceCandidate,
@@ -22,6 +25,11 @@ from app.research.models import (
 MAX_PROVIDER_RESPONSE_BYTES = 4_000_000
 ATOM_NAMESPACE = "{http://www.w3.org/2005/Atom}"
 ARXIV_NAMESPACE = "{http://arxiv.org/schemas/atom}"
+SUPPORTED_PROVIDER_ENCODINGS = {"", "identity", "gzip", "x-gzip", "deflate"}
+OPENALEX_ID_PATTERN = re.compile(
+    r"^(?:https?://(?:api\.)?openalex\.org/(?:works/)?)?(W\d+)$",
+    re.IGNORECASE,
+)
 
 
 class ConnectorError(Exception):
@@ -147,6 +155,7 @@ class ProviderHttpClient:
             url,
             headers={
                 "Accept": "application/json, application/atom+xml, application/xml",
+                "Accept-Encoding": "gzip, deflate, identity",
                 "User-Agent": user_agent,
             },
         )
@@ -159,17 +168,117 @@ class ProviderHttpClient:
             response_origin = _origin(response.geturl())
             if response_origin != origin:
                 raise ConnectorError("Research provider redirected to a different origin")
+            content_encoding = (
+                response.headers.get("Content-Encoding", "identity").strip().casefold()
+            )
+            if content_encoding not in SUPPORTED_PROVIDER_ENCODINGS:
+                raise ConnectorError(
+                    f"Research provider returned unsupported Content-Encoding: {content_encoding}"
+                )
+            is_compressed = content_encoding in {"gzip", "x-gzip", "deflate"}
+            wire_limit = max(max_bytes * 2, max_bytes + 65536) if is_compressed else max_bytes
             content_length = response.headers.get("Content-Length")
             if content_length is not None:
                 try:
-                    if int(content_length) > max_bytes:
+                    if int(content_length) > wire_limit:
                         raise ConnectorError("Research provider response exceeded the byte limit")
                 except ValueError as error:
-                    raise ConnectorError("Research provider returned invalid Content-Length") from error
-            body = response.read(max_bytes + 1)
-            if len(body) > max_bytes:
-                raise ConnectorError("Research provider response exceeded the byte limit")
+                    raise ConnectorError(
+                        "Research provider returned invalid Content-Length"
+                    ) from error
+            body = _read_provider_stream(response, content_encoding, max_bytes, wire_limit)
             return response.headers.get("Content-Type", ""), body
+
+
+def _read_provider_stream(
+    stream: Any,
+    content_encoding: str,
+    max_bytes: int,
+    wire_limit: int,
+) -> bytes:
+    if content_encoding in {"", "identity"}:
+        body = stream.read(max_bytes + 1)
+        if len(body) > max_bytes:
+            raise ConnectorError("Research provider response exceeded the byte limit")
+        return body
+
+    wire_chunks: list[bytes] = []
+    wire_total = 0
+    decompressor = (
+        zlib.decompressobj(16 + zlib.MAX_WBITS)
+        if content_encoding in {"gzip", "x-gzip"}
+        else zlib.decompressobj(zlib.MAX_WBITS)
+    )
+    output_chunks: list[bytes] = []
+    output_total = 0
+    deflate_fallback_used = False
+
+    def feed_piece(raw: bytes, obj: Any) -> Any:
+        nonlocal output_total
+        pending = raw
+        while pending:
+            budget = max_bytes + 1 - output_total
+            piece = obj.decompress(pending, max(1, budget))
+            if piece:
+                output_total += len(piece)
+                if output_total > max_bytes:
+                    raise ConnectorError("Research provider response exceeded the byte limit")
+                output_chunks.append(piece)
+            if obj.unconsumed_tail:
+                pending = obj.unconsumed_tail
+            elif content_encoding in {"gzip", "x-gzip"} and obj.eof and obj.unused_data:
+                pending = obj.unused_data
+                obj = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            else:
+                pending = b""
+        return obj
+
+    while True:
+        chunk = stream.read(min(64 * 1024, wire_limit + 1 - wire_total))
+        if not chunk:
+            break
+        wire_total += len(chunk)
+        if wire_total > wire_limit:
+            raise ConnectorError("Research provider response exceeded the byte limit")
+        if content_encoding == "deflate" and not deflate_fallback_used and output_total == 0:
+            wire_chunks.append(chunk)
+        try:
+            decompressor = feed_piece(chunk, decompressor)
+            if output_total > 0:
+                wire_chunks.clear()
+        except zlib.error as error:
+            if content_encoding == "deflate" and not deflate_fallback_used and output_total == 0:
+                deflate_fallback_used = True
+                decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+                buffered = b"".join(wire_chunks)
+                wire_chunks.clear()
+                try:
+                    decompressor = feed_piece(buffered, decompressor)
+                except zlib.error as raw_error:
+                    raise ConnectorError(
+                        "Research provider returned invalid compressed data"
+                    ) from raw_error
+            else:
+                raise ConnectorError(
+                    "Research provider returned invalid compressed data"
+                ) from error
+
+    if wire_total == 0:
+        return b""
+    try:
+        tail = decompressor.flush(max(1, max_bytes + 1 - output_total))
+    except zlib.error as error:
+        raise ConnectorError("Research provider returned invalid compressed data") from error
+    if tail:
+        output_total += len(tail)
+        if output_total > max_bytes:
+            raise ConnectorError("Research provider response exceeded the byte limit")
+        output_chunks.append(tail)
+    if decompressor.unconsumed_tail or not decompressor.eof:
+        if output_total > max_bytes:
+            raise ConnectorError("Research provider response exceeded the byte limit")
+        raise ConnectorError("Research provider returned truncated compressed data")
+    return b"".join(output_chunks)
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -208,7 +317,7 @@ class OpenAlexProvider:
 
     def search(self, query: str, limit: int = 10) -> list[SourceCandidate]:
         _validate_search(query, limit)
-        parameters = {
+        parameters: dict[str, Any] = {
             "search": query.strip(),
             "per-page": limit,
             "select": self.select_fields,
@@ -224,6 +333,72 @@ class OpenAlexProvider:
             raise ConnectorError("OpenAlex returned an invalid works response")
         return [candidate for item in results if (candidate := self._candidate(item))]
 
+    def fetch_related_works(
+        self,
+        work_id_or_doi: str,
+        limit: int = 5,
+    ) -> list[SourceCandidate]:
+        cleaned = work_id_or_doi.strip()
+        if not cleaned or len(cleaned) > 500:
+            raise ValueError("work_id_or_doi must contain 1 to 500 characters")
+        if not 1 <= limit <= 100:
+            raise ValueError("Related works limit must be between 1 and 100")
+
+        openalex_id = self._resolve_openalex_id(cleaned)
+        if openalex_id is None:
+            return []
+
+        parameters: dict[str, Any] = {
+            "filter": f"cites:{openalex_id},is_oa:true",
+            "per-page": limit,
+            "select": self.select_fields,
+        }
+        if self.contact_email:
+            parameters["mailto"] = self.contact_email
+        response = self.client.get_json(
+            f"{self.endpoint}?{urlencode(parameters)}",
+            self.origin,
+        )
+        results = response.get("results") if isinstance(response, dict) else None
+        if not isinstance(results, list):
+            raise ConnectorError("OpenAlex returned an invalid related works response")
+        return [candidate for item in results if (candidate := self._candidate(item))]
+
+    def _resolve_openalex_id(self, work_id_or_doi: str) -> str | None:
+        match = OPENALEX_ID_PATTERN.match(work_id_or_doi)
+        if match:
+            return match.group(1).upper()
+        try:
+            normalized_doi = ResearchSource.normalize_doi(work_id_or_doi)
+        except ValueError as error:
+            raise ValueError(
+                "work_id_or_doi must be an OpenAlex work ID or valid DOI"
+            ) from error
+        if not normalized_doi:
+            raise ValueError("work_id_or_doi must be an OpenAlex work ID or valid DOI")
+
+        lookup_params: dict[str, Any] = {
+            "filter": f"doi:https://doi.org/{normalized_doi}",
+            "per-page": 1,
+            "select": "id",
+        }
+        if self.contact_email:
+            lookup_params["mailto"] = self.contact_email
+        lookup_response = self.client.get_json(
+            f"{self.endpoint}?{urlencode(lookup_params)}",
+            self.origin,
+        )
+        results = lookup_response.get("results") if isinstance(lookup_response, dict) else None
+        if not isinstance(results, list):
+            raise ConnectorError("OpenAlex returned an invalid DOI lookup response")
+        if not results or not isinstance(results[0], dict):
+            return None
+        record_id = results[0].get("id")
+        if not isinstance(record_id, str):
+            return None
+        id_match = OPENALEX_ID_PATTERN.match(record_id.strip())
+        return id_match.group(1).upper() if id_match else None
+
     @staticmethod
     def _candidate(item: Any) -> SourceCandidate | None:
         if not isinstance(item, dict):
@@ -232,13 +407,16 @@ class OpenAlexProvider:
         record_url = item.get("id")
         if not isinstance(title, str) or not title.strip() or not isinstance(record_url, str):
             return None
-        doi = item.get("doi")
-        if isinstance(doi, str):
-            canonical_url = doi
+        doi = _clean_doi(item.get("doi"))
+        raw_doi = item.get("doi")
+        if doi and isinstance(raw_doi, str) and raw_doi.strip().startswith(("http://", "https://")):
+            canonical_url = raw_doi.strip()
+        elif doi:
+            canonical_url = f"https://doi.org/{doi}"
         else:
             best_location = item.get("best_oa_location") or {}
             canonical_url = (
-                best_location.get("landing_page_url")
+                _clean_http_url(best_location.get("landing_page_url"))
                 if isinstance(best_location, dict)
                 else None
             ) or record_url
@@ -268,7 +446,7 @@ class OpenAlexProvider:
             published_at=published_at,
             access_level=access_level,
             license=best_location.get("license"),
-            open_access_url=best_location.get("pdf_url"),
+            open_access_url=_clean_http_url(best_location.get("pdf_url")),
             abstract=abstract,
         )
 
@@ -288,7 +466,7 @@ class CrossrefProvider:
 
     def search(self, query: str, limit: int = 10) -> list[SourceCandidate]:
         _validate_search(query, limit)
-        parameters = {
+        parameters: dict[str, Any] = {
             "query.bibliographic": query.strip(),
             "rows": limit,
             "select": (
@@ -313,15 +491,13 @@ class CrossrefProvider:
         if not isinstance(item, dict):
             raise ConnectorError("Crossref returned an invalid work record")
         titles = item.get("title")
-        doi = item.get("DOI")
+        doi = _clean_doi(item.get("DOI"))
         if not isinstance(titles, list) or not titles or not isinstance(titles[0], str):
             return None
         title = titles[0].strip()
-        if not title or not isinstance(doi, str):
+        if not title or not doi:
             return None
-        url = item.get("URL") or f"https://doi.org/{doi}"
-        if not isinstance(url, str):
-            return None
+        url = _clean_http_url(item.get("URL")) or f"https://doi.org/{doi}"
         authors = []
         for author in item.get("author", []):
             if not isinstance(author, dict):
@@ -418,11 +594,232 @@ class ArxivProvider:
             title=" ".join(title.split()),
             canonical_url=f"https://arxiv.org/abs/{arxiv_id}",
             open_access_url=f"https://arxiv.org/pdf/{arxiv_id}",
-            doi=doi_element.text if doi_element is not None else None,
+            doi=_clean_doi(doi_element.text) if doi_element is not None else None,
             authors=authors,
             published_at=published_at,
             access_level=SourceAccessLevel.ABSTRACT if summary else SourceAccessLevel.METADATA,
             abstract=" ".join(summary.split()) if summary else None,
+        )
+
+
+class SemanticScholarProvider:
+    provider_name = "semantic_scholar"
+    origin = "https://api.semanticscholar.org"
+    endpoint = f"{origin}/graph/v1/paper/search"
+    fields = (
+        "paperId,title,abstract,year,publicationDate,authors,venue,"
+        "externalIds,isOpenAccess,openAccessPdf,url"
+    )
+
+    def __init__(self, client: ProviderHttpClient | None = None) -> None:
+        self.client = client or ProviderHttpClient()
+
+    def search(self, query: str, limit: int = 10) -> list[SourceCandidate]:
+        _validate_search(query, limit)
+        parameters = {
+            "query": query.strip(),
+            "limit": limit,
+            "fields": self.fields,
+        }
+        response = self.client.get_json(
+            f"{self.endpoint}?{urlencode(parameters)}",
+            self.origin,
+        )
+        if not isinstance(response, dict):
+            raise ConnectorError("Semantic Scholar returned an invalid search response")
+        if response.get("total") == 0 and "data" not in response:
+            return []
+        items = response.get("data")
+        if not isinstance(items, list):
+            raise ConnectorError("Semantic Scholar returned an invalid search response")
+        return [candidate for item in items if (candidate := self._candidate(item))]
+
+    @staticmethod
+    def _candidate(item: Any) -> SourceCandidate | None:
+        if not isinstance(item, dict):
+            raise ConnectorError("Semantic Scholar returned an invalid paper record")
+        title = item.get("title")
+        paper_id = item.get("paperId")
+        if not isinstance(title, str) or not title.strip():
+            return None
+        if not isinstance(paper_id, str) or not paper_id.strip():
+            return None
+        paper_id = paper_id.strip()
+
+        external_ids = item.get("externalIds")
+        doi = (
+            _clean_doi(external_ids.get("DOI"))
+            if isinstance(external_ids, dict)
+            else None
+        )
+        oa_pdf = item.get("openAccessPdf")
+        open_access_url = (
+            _clean_http_url(oa_pdf.get("url"))
+            if isinstance(oa_pdf, dict)
+            else None
+        )
+        canonical_url = (
+            _clean_http_url(item.get("url"))
+            or f"https://www.semanticscholar.org/paper/{paper_id}"
+        )
+        raw_abstract = item.get("abstract")
+        abstract = (
+            " ".join(raw_abstract.split())[:100_000] or None
+            if isinstance(raw_abstract, str) and raw_abstract.strip()
+            else None
+        )
+        if open_access_url:
+            access_level = SourceAccessLevel.FULL_TEXT
+        elif abstract:
+            access_level = SourceAccessLevel.ABSTRACT
+        else:
+            access_level = SourceAccessLevel.METADATA
+
+        authors: list[ResearchAuthor] = []
+        raw_authors = item.get("authors")
+        if isinstance(raw_authors, list):
+            for entry in raw_authors:
+                if not isinstance(entry, dict):
+                    continue
+                name = entry.get("name")
+                if isinstance(name, str) and name.strip():
+                    author_id = entry.get("authorId")
+                    authors.append(
+                        ResearchAuthor(
+                            name=name.strip(),
+                            identifier=str(author_id).strip() if author_id else None,
+                        )
+                    )
+
+        published_at = _parse_date(item.get("publicationDate"))
+        if published_at is None:
+            year = item.get("year")
+            if isinstance(year, int) and 1500 <= year <= 2200:
+                published_at = date(year, 1, 1)
+
+        venue = item.get("venue")
+        publisher = venue.strip() if isinstance(venue, str) and venue.strip() else None
+
+        return SourceCandidate(
+            provider=SemanticScholarProvider.provider_name,
+            external_id=paper_id,
+            kind=ResearchSourceKind.SCHOLARLY_RECORD,
+            title=" ".join(title.split()),
+            canonical_url=canonical_url,
+            doi=doi,
+            authors=authors,
+            publisher=publisher,
+            published_at=published_at,
+            access_level=access_level,
+            open_access_url=open_access_url,
+            abstract=abstract,
+        )
+
+
+class PubMedProvider:
+    provider_name = "pubmed"
+    origin = "https://www.ebi.ac.uk"
+    endpoint = f"{origin}/europepmc/webservices/rest/search"
+
+    def __init__(self, client: ProviderHttpClient | None = None) -> None:
+        self.client = client or ProviderHttpClient()
+
+    def search(self, query: str, limit: int = 10) -> list[SourceCandidate]:
+        _validate_search(query, limit)
+        parameters = {
+            "query": query.strip(),
+            "format": "json",
+            "resultType": "core",
+            "pageSize": limit,
+        }
+        response = self.client.get_json(
+            f"{self.endpoint}?{urlencode(parameters)}",
+            self.origin,
+        )
+        result_list = response.get("resultList") if isinstance(response, dict) else None
+        results = result_list.get("result") if isinstance(result_list, dict) else None
+        if not isinstance(results, list):
+            raise ConnectorError("PubMed (Europe PMC) returned an invalid search response")
+        return [candidate for item in results if (candidate := self._candidate(item))]
+
+    @staticmethod
+    def _candidate(item: Any) -> SourceCandidate | None:
+        if not isinstance(item, dict):
+            raise ConnectorError("PubMed (Europe PMC) returned an invalid article record")
+        raw_title = item.get("title")
+        if not isinstance(raw_title, str):
+            return None
+        title = _strip_markup(raw_title)
+        if not title:
+            return None
+
+        record_id = item.get("id") or item.get("pmid") or item.get("pmcid")
+        if not isinstance(record_id, str) or not record_id.strip():
+            return None
+        record_id = record_id.strip()
+        source_code_raw = item.get("source")
+        source_code = (
+            source_code_raw.strip()
+            if isinstance(source_code_raw, str) and source_code_raw.strip()
+            else "MED"
+        )
+        canonical_url = f"https://europepmc.org/article/{source_code}/{record_id}"
+        doi = _clean_doi(item.get("doi"))
+
+        authors = _europe_pmc_authors(item.get("authorList"))
+        journal_title = item.get("journalTitle")
+        if not isinstance(journal_title, str) or not journal_title.strip():
+            journal_info = item.get("journalInfo")
+            journal = journal_info.get("journal") if isinstance(journal_info, dict) else None
+            journal_title = journal.get("title") if isinstance(journal, dict) else None
+        publisher = (
+            journal_title.strip()
+            if isinstance(journal_title, str) and journal_title.strip()
+            else None
+        )
+
+        published_at = _parse_date(item.get("firstPublicationDate"))
+        if published_at is None:
+            pub_year = item.get("pubYear")
+            if isinstance(pub_year, (int, str)) and str(pub_year).isdigit():
+                year = int(pub_year)
+                if 1500 <= year <= 2200:
+                    published_at = date(year, 1, 1)
+
+        raw_abstract = item.get("abstractText")
+        abstract = (
+            _strip_markup(raw_abstract)[:100_000] or None
+            if isinstance(raw_abstract, str) and raw_abstract.strip()
+            else None
+        )
+
+        is_oa = item.get("isOpenAccess") == "Y" or item.get("isOpenAccess") is True
+        pmcid = item.get("pmcid")
+        open_access_url = _europe_pmc_oa_pdf_url(item.get("fullTextUrlList"), pmcid, is_oa)
+        if open_access_url:
+            access_level = SourceAccessLevel.FULL_TEXT
+        elif abstract:
+            access_level = SourceAccessLevel.ABSTRACT
+        else:
+            access_level = SourceAccessLevel.METADATA
+
+        license_val = item.get("license")
+        external_id_val = item.get("pmid") or pmcid or record_id
+
+        return SourceCandidate(
+            provider=PubMedProvider.provider_name,
+            external_id=str(external_id_val).strip(),
+            kind=ResearchSourceKind.SCHOLARLY_RECORD,
+            title=title,
+            canonical_url=canonical_url,
+            doi=doi,
+            authors=authors,
+            publisher=publisher,
+            published_at=published_at,
+            access_level=access_level,
+            license=license_val.strip() if isinstance(license_val, str) and license_val.strip() else None,
+            open_access_url=open_access_url,
+            abstract=abstract,
         )
 
 
@@ -461,8 +858,8 @@ class SearxngProvider:
             if not isinstance(item, dict):
                 raise ConnectorError("SearXNG returned an invalid result record")
             title = item.get("title")
-            result_url = item.get("url")
-            if not isinstance(title, str) or not title.strip() or not isinstance(result_url, str):
+            result_url = _clean_http_url(item.get("url"))
+            if not isinstance(title, str) or not title.strip() or not result_url:
                 continue
             published_at = _parse_date(item.get("publishedDate"))
             snippet = item.get("content")
@@ -526,6 +923,27 @@ def _origin(url: str) -> str:
     return f"{scheme}://{hostname.casefold()}:{port}"
 
 
+def _clean_doi(value: Any) -> str | None:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        return ResearchSource.normalize_doi(value)
+    except ValueError:
+        return None
+
+
+def _clean_http_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if not cleaned:
+        return None
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.casefold() not in {"http", "https"} or not parsed.hostname:
+        return None
+    return cleaned
+
+
 def _openalex_authors(authorships: Any) -> list[ResearchAuthor]:
     if not isinstance(authorships, list):
         return []
@@ -544,6 +962,59 @@ def _openalex_authors(authorships: Any) -> list[ResearchAuthor]:
                 )
             )
     return authors
+
+
+def _europe_pmc_authors(author_list: Any) -> list[ResearchAuthor]:
+    entries = author_list.get("author") if isinstance(author_list, dict) else None
+    if not isinstance(entries, list):
+        return []
+    authors: list[ResearchAuthor] = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        full_name = entry.get("fullName")
+        if isinstance(full_name, str) and full_name.strip():
+            name = full_name.strip()
+        else:
+            name = " ".join(
+                part.strip()
+                for part in (entry.get("firstName"), entry.get("lastName"))
+                if isinstance(part, str) and part.strip()
+            )
+        if not name:
+            continue
+        identifier = None
+        author_id = entry.get("authorId")
+        if isinstance(author_id, dict) and isinstance(author_id.get("value"), str):
+            identifier = author_id["value"].strip() or None
+        authors.append(ResearchAuthor(name=name, identifier=identifier))
+    return authors
+
+
+def _europe_pmc_oa_pdf_url(
+    full_text_url_list: Any,
+    pmcid: Any,
+    is_oa: bool,
+) -> str | None:
+    entries = (
+        full_text_url_list.get("fullTextUrl")
+        if isinstance(full_text_url_list, dict)
+        else None
+    )
+    if isinstance(entries, list):
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            style = str(entry.get("documentStyle") or "").strip().casefold()
+            avail_code = str(entry.get("availabilityCode") or "").strip().upper()
+            avail = str(entry.get("availability") or "").strip().casefold()
+            if style == "pdf" and (is_oa or avail_code in {"OA", "F"} or "free" in avail or "open" in avail):
+                url = _clean_http_url(entry.get("url"))
+                if url:
+                    return url
+    if is_oa and isinstance(pmcid, str) and pmcid.strip():
+        return f"https://europepmc.org/backend/ptpmcrender.fcgi?accid={pmcid.strip()}&blobtype=pdf"
+    return None
 
 
 def _reconstruct_abstract(inverted_index: Any) -> str | None:

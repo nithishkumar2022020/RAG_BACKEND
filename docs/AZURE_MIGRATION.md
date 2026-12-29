@@ -1,224 +1,172 @@
-# Azure migration and operations
+# Forever-$0 Cloud Architecture, Provisioning & Operations Runbook
 
-## Status and scope
+This guide is the production infrastructure and operations runbook for **SYNQRA Scholar**. It documents the **Forever-$0** cloud topology defined in `infra/azure/main.bicep` and `DECISIONS.md`, idempotent bootstrap via `./infra/setup.sh`, secretless GitHub OIDC releases via `.github/workflows/deploy-azure.yml`, FinOps cost caps, and safe decommissioning via `./infra/teardown.sh`.
 
-The application has Azure adapters for Azure OpenAI, AI Search, Blob Storage, Entra ID,
-Azure Monitor, and PostgreSQL. The repository also contains an Azure Bicep foundation and a
-**manual-only** GitHub Actions deployment workflow.
+---
 
-This is not evidence that an Azure subscription has been provisioned or that production data
-has been moved. No Azure deployment, live authentication cutover, or data copy has been run.
-The existing `main` workflow still deploys to EC2. The Azure workflow is deliberately
-`workflow_dispatch` only; do not disable the current route until the Azure environment passes
-the acceptance checks below.
+## 1. Why Forever-$0 (Replacing Legacy Paid Cloud Traps)
 
-## Target architecture
+Earlier iterations and standard cloud reference templates rely on always-on VMs (EC2), 3-container Milvus stacks, Azure AI Search (`~$73–$250/mo`), Azure Database for PostgreSQL VMs, Azure Container Registry (`~$5+/mo`), Azure Key Vault per-operation secrets, and `minReplicas >= 1` workers. Even with zero active users, those architectures incur recurring monthly charges as soon as trial credits expire.
 
-| Concern | Azure target | Current transition path |
-|---|---|---|
-| User identity | Microsoft Entra ID access tokens | Cognito verification remains available |
-| Generation and embeddings | Azure OpenAI deployments | Gemini remains usable for local/rollback work |
-| Dense vector search | Azure AI Search | Milvus/Zilliz remains the migration source |
-| Original PDFs | Azure Blob Storage with managed identity | Local disk and Cloudflare R2 remain available |
-| Research metadata, jobs, and drafts | Azure Database for PostgreSQL Flexible Server | Local SQLite remains for development |
-| API and research worker | Azure Container Apps | Existing EC2/Compose deployment remains unchanged |
-| Secrets | Azure Key Vault references | Inject secrets through the runtime identity; do not commit them |
-| Logs and metrics | Azure Monitor / Application Insights | Local structured logs remain available |
-| Image registry | Azure Container Registry | GHCR remains used by the existing EC2 path |
+SYNQRA Scholar replaces every paid bottleneck with **permanent Always-Free** cloud services co-located in **Singapore (`southeastasia` / `ap-southeast-1`)**:
 
-The Bicep template creates a VNet-integrated Container Apps environment and a private
-PostgreSQL server. Blob, Search, OpenAI, and Key Vault use authenticated service endpoints;
-the template does not configure private endpoints for those services. Before production,
-confirm region/model quota, PostgreSQL sizing and backup policy, network policy, retention,
-cost budgets, and service availability for the chosen subscription.
+| Architectural Concern | Production Service | Always-Free Allowance | Steady / Idle Cost |
+| :--- | :--- | :--- | :--- |
+| **Web SPA & Edge CDN** | **Cloudflare Pages** (`synqra-scholar`) | Unlimited static requests & bandwidth | **$0.00/mo** |
+| **Identity & OIDC PKCE** | **Microsoft Entra ID** (`entra_id`) | 50,000 Monthly Active Users (MAUs) | **$0.00/mo** |
+| **Scale-to-Zero API** | **Azure Container Apps Consumption** (`synqra-api`, `0.5` vCPU / `1.0Gi`, `minReplicas: 0..2`) | 180,000 vCPU-s + 360,000 GiB-s + 2M reqs/mo | **$0.00/mo** |
+| **On-Demand Worker** | **ACA Manual Job** (`synqra-worker-job`, `--drain-and-exit`, `replicaTimeout: 1800`) | Shares ACA Consumption Always-Free grant | **$0.00/mo** |
+| **Schema Migrations** | **ACA Manual Job** (`synqra-migration-job`, `alembic upgrade head`, `replicaTimeout: 900`) | Runs once per release (~5–15 vCPU-s) | **$0.00/mo** |
+| **Container Registry** | **GitHub Container Registry (`ghcr.io`)** | Free public container image hosting & pulls | **$0.00/mo** |
+| **SQL + `pgvector` + FTS** | **Neon Serverless PostgreSQL 16** (`ap-southeast-1`, scale-to-zero) | 0.5 GB storage + 100 CU-hours/mo | **$0.00/mo** |
+| **PDF Object Storage** | **Cloudflare R2** (`synqra-documents`) | 10 GB storage + **$0 egress** + 1M Class A / 10M Class B ops/mo | **$0.00/mo** |
+| **Runtime Secrets** | **Native ACA Encrypted Secrets** (`@secure()` Bicep parameters) | Built into ACA at $0 | **$0.00/mo** |
+| **Telemetry & FinOps** | **Log Analytics (`PerGB2018`)** (`dailyQuotaGb: 0.15`, 30d retention) + **$1 Budget (`1%` = $0.01 alert)** | 5 GB/mo Always-Free ingestion (`0.15 * 31 = 4.65 GB` max) | **$0.00/mo** |
 
-The template grants the runtime identity Azure AI Search **Search Service Contributor** so
-the application can create its indexes on first use. This is broader than normal query/write
-access. After both indexes exist, review the service permissions, grant only the required
-index data roles, and set `AZURE_AI_SEARCH_CREATE_INDEXES=false`.
+---
 
-## Required deployment inputs
+## 2. Azure Resources Provisioned by `infra/azure/main.bicep`
 
-Provisioning requires an Azure subscription and an operator with resource deployment and
-role-assignment permissions. The Bicep parameters include:
+`infra/azure/main.bicep` deploys strictly at `resourceGroup` scope (`rg-synqra-scholar`, default location `southeastasia`) with **zero** VNets, Private DNS Zones, ACR, Key Vault, Blob Storage, AI Search, or PostgreSQL Flexible Servers:
 
-- `environmentName`: lowercase, DNS-safe prefix.
-- `entraTenantId` and `entraApiAudience`: the tenant and API audience configured in Entra.
-- `postgresAdminUsername`/`postgresAdminPassword`, `postgresAppPassword`, and
-  `postgresMigratorPassword`: the API/worker use `rag_app`, while the one-shot deployment
-  job uses `rag_migrator` for Alembic. The administrator provisions both roles but is never
-  used by the API or worker. Keep the passwords in a secure parameter file outside the repo.
-- `corsAllowedOrigins`: exact browser frontend origins; leave empty when there is no browser
-  client.
-- `openAiLocation`, model deployment names, Search SKU, and PostgreSQL SKU: choose only after
-  checking regional availability, quota, and cost.
+1. **`synqra-logs-<suffix>` (`Microsoft.OperationalInsights/workspaces`):** `PerGB2018` SKU with `retentionInDays: 30` and `workspaceCapping.dailyQuotaGb: 0.15`, mathematically guaranteeing monthly ingestion stays below the 5.0 GB Always-Free ceiling.
+2. **`synqra-insights-<suffix>` (`Microsoft.Insights/components`):** Workspace-backed Application Insights receiving OpenTelemetry traces and stage metrics.
+3. **`synqra-aca-env` (`Microsoft.App/managedEnvironments`):** Serverless `Consumption` workload profile streaming container logs to `synqra-logs-<suffix>`.
+4. **`synqra-api` (`Microsoft.App/containerApps`):** External HTTPS ingress (`targetPort: 8000`, `allowInsecure: false`), explicit CORS allowlist, `SystemAssigned` Managed Identity, `minReplicas: 0`, `maxReplicas: 2`, HTTP concurrency scaling (`20` concurrent requests/replica), `/health` liveness & readiness probes, and `WORKER_DISPATCH_MODE=aca_job`.
+5. **`synqra-worker-job` (`Microsoft.App/jobs`):** `Manual` trigger job executing `python -m app.research.worker --drain-and-exit` (`0.5` vCPU / `1.0Gi`, `replicaTimeout: 1800`, `replicaRetryLimit: 1`).
+6. **`synqra-migration-job` (`Microsoft.App/jobs`):** `Manual` trigger job executing `alembic upgrade head` (`0.5` vCPU / `1.0Gi`, `replicaTimeout: 900`, `replicaRetryLimit: 0`).
+7. **`apiStartWorkerJobAssignment` (`Microsoft.Authorization/roleAssignments`):** Grants `synqra-api`'s Managed Identity the built-in **Container Apps Jobs Operator** role (`b9a307c4-5aa3-4b52-ba60-2b17c136cd7b`) scoped **strictly** to `scope: workerJob`—so `synqra-api` can start `synqra-worker-job` and has zero permissions over `synqra-migration-job` or any other resource.
+8. **`synqra-zero-spend-budget` (`Microsoft.Consumption/budgets`, conditional on `budgetAlertEmail`):** Configures a `$1.00` monthly cost budget firing actual-spend email alerts at **`1%` (`$0.01` zero-spend early warning)**, **`50%` (`$0.50`)**, and **`100%` (`$1.00`)**.
 
-Review the full deployment before applying it:
+---
 
-```sh
-az login
-az account set --subscription "$AZURE_SUBSCRIPTION_ID"
-az group create --name "$AZURE_RESOURCE_GROUP" --location "$AZURE_LOCATION"
-az deployment group what-if \
-  --resource-group "$AZURE_RESOURCE_GROUP" \
-  --template-file infra/azure/main.bicep \
-  --parameters @/secure/path/azure.parameters.json
+## 3. One-Command Idempotent Bootstrap (`./infra/setup.sh`)
+
+### 3.1 Prerequisites
+
+1. **Azure CLI (`az`)** logged into your Azure account (`az login`), **Node.js 22+ (`npx`)** authenticated with Cloudflare (`npx wrangler login` or `CLOUDFLARE_API_TOKEN`), and `psql` or `python3` (with `psycopg`).
+2. **Neon Serverless PostgreSQL** project created in **AWS Asia Pacific (Singapore) — `ap-southeast-1`** (`postgresql+psycopg://...?sslmode=require`).
+3. **Cloudflare R2** S3 API token (`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`).
+4. **Google AI Studio** free Gemini API key(s) (`GEMINI_API_KEYS`), plus optional free keys for Groq (`GROQ_API_KEYS`), Cerebras (`CEREBRAS_API_KEYS`), and OpenRouter (`OPENROUTER_API_KEYS`).
+
+### 3.2 Configure `.env.deploy` (Gitignored)
+
+Create `.env.deploy` in the repository root (never committed; `infra/setup.sh` loads it automatically without printing secret values):
+
+```dotenv
+AZURE_SUBSCRIPTION_ID=<your-azure-subscription-guid>
+AZURE_RESOURCE_GROUP=rg-synqra-scholar
+AZURE_LOCATION=southeastasia
+ENVIRONMENT_NAME=synqra
+CONTAINER_IMAGE=ghcr.io/nithishkumar2022020/rag_backend:latest
+
+RESEARCH_DATABASE_URL=postgresql+psycopg://<user>:<pass>@<ep>.ap-southeast-1.aws.neon.tech/<db>?sslmode=require
+GEMINI_API_KEYS=<gemini-key-1>,<gemini-key-2>
+GROQ_API_KEYS=
+CEREBRAS_API_KEYS=
+OPENROUTER_API_KEYS=
+
+R2_ACCOUNT_ID=<cloudflare-account-id>
+R2_BUCKET=synqra-documents
+R2_ACCESS_KEY_ID=<r2-access-key-id>
+R2_SECRET_ACCESS_KEY=<r2-secret-access-key>
+CF_PAGES_PROJECT=synqra-scholar
+
+RESEARCH_CONTACT_EMAIL=you@example.com
+BUDGET_ALERT_EMAIL=you@example.com
 ```
 
-Only after reviewing the `what-if` output should an authorized operator run
-`az deployment group create` with the same arguments. Keep the secure parameter file outside
-Git, restrict its permissions, and do not put credentials in shell history or workflow logs.
-The deployment identity also needs Key Vault secret-write rights because the template creates
-the database connection and Monitor connection-string secrets. A separate Key Vault contains
-the administrator, migration, and application URLs. It is readable only by the one-shot
-database bootstrap job; the API and worker receive only the application-role URL. The
-application role receives data access while schema changes run under the migration role.
-Role assignment propagation can delay the first container startup.
+> `BYOK_MASTER_KEY` is generated automatically in memory via `openssl rand -base64 36` if omitted, or you can pre-supply a `>=32`-character random secret in `.env.deploy` to preserve vault keys across full re-provisionings.
 
-The template uses a public sample container image as a bootstrap placeholder. The first
-application release must replace it with the project image; the API ingress starts internal
-and the manual deployment workflow enables external ingress only after publishing the project
-image. Do not route users to the placeholder applications.
+### 3.3 Dry-Run Validation & Live Provisioning
 
-After provisioning, inspect deployment outputs with
-`az deployment group show --resource-group "$AZURE_RESOURCE_GROUP" --name <deployment-name>
---query properties.outputs`. Use the returned names for the GitHub environment variables.
+Always preview the execution plan with `--dry-run` first:
 
-## Manual GitHub Actions deployment
-
-The `Deploy to Azure` workflow builds the current commit, pushes its SHA-tagged image to ACR,
-bootstraps the separate application and migration database roles, runs Alembic migrations as
-the migration role, updates the API and worker, and checks `/health`. It does **not**
-provision Azure resources or move data. It does not run on `push`.
-
-Configure a protected GitHub environment named `azure-production`, with required reviewer
-approval, and add these environment **variables**:
-
-- `AZURE_CLIENT_ID`, `AZURE_TENANT_ID`, `AZURE_SUBSCRIPTION_ID`
-- `AZURE_RESOURCE_GROUP`, `AZURE_ACR_NAME`
-- `AZURE_API_CONTAINER_APP`, `AZURE_WORKER_CONTAINER_APP`, `AZURE_MIGRATION_JOB`
-
-Configure an Entra federated credential for the GitHub deployment identity with issuer
-`https://token.actions.githubusercontent.com`, audience `api://AzureADTokenExchange`, and
-subject `repo:nithishkumar2022020/RAG_BACKEND:environment:azure-production`. Grant only the
-deployment permissions it needs, including ACR push and Container Apps update/job execution.
-Do not add a client secret to GitHub.
-
-Run the workflow manually only after infrastructure, role assignments, application settings,
-index definitions, database migrations, and the initial data pilot are ready. A successful
-workflow run is not by itself a production cutover approval.
-
-## Data migration
-
-All copy commands are **dry-run by default**. They never delete source data. Keep the source
-services online and take provider-native backups/snapshots before the production copy.
-Execute the pilot with a small `--max-*` limit, verify results and application access, then
-run the full copy during an approved migration window.
-
-### R2 originals to Blob
-
-Configure the existing `R2_*` source variables and Azure Blob destination settings. Boto3
-remains a runtime dependency while the R2 adapter is still supported. For local testing, use
-an Azure identity with Blob Data Contributor; the deployed Container Apps use their managed
-identities.
-
-```sh
-uv run python -m app.operations.migrate_r2_to_azure_blob --max-objects 10
-uv run python -m app.operations.migrate_r2_to_azure_blob --max-objects 10 --execute
+```bash
+./infra/setup.sh --dry-run
 ```
 
-After verifying the pilot, run without `--max-objects` and with `--execute`. The migration
-preserves the object path relative to `R2_PREFIX`, placing it under `AZURE_STORAGE_PREFIX`.
-Existing destination blobs are skipped, making retries safe. Source R2 objects are retained.
+Then run the idempotent provisioning script:
 
-### Research SQL data to PostgreSQL
-
-Create the destination schema and roles first by setting
-`POSTGRES_ADMIN_URL`, `MIGRATION_DATABASE_URL`, and `RESEARCH_DATABASE_URL` through a secure
-local environment or secret store, then run
-`uv run python -m app.operations.bootstrap_postgres`. Alembic uses the migration role; the
-API/worker connection remains the restricted application role. Set
-`SOURCE_RESEARCH_DATABASE_URL` and `TARGET_RESEARCH_DATABASE_URL` for the data copy the same
-way; do not pass database URLs on the command line.
-
-```sh
-uv run python -m app.operations.migrate_research_database
-uv run python -m app.operations.migrate_research_database --batch-size 500 --execute
+```bash
+./infra/setup.sh
 ```
 
-This copies the research tables in foreign-key order, uses bounded batches, and skips
-conflicting rows so a partial migration can be retried. It does not drop or truncate data.
-For an Entra cutover, also pass `--owner-mapping /secure/path/owner-map.csv`. The CSV must have
-exactly the headers `source_sub,target_sub`. Generate this mapping from a verified account
-linking process; do not guess matches from email addresses. In Entra mode, an unmapped owner
-stops the copy rather than silently changing access.
+`setup.sh` performs six idempotent steps without ever enabling `set -x` or passing secrets on process `argv`:
 
-### Milvus vectors to Azure AI Search
+1. Selects `AZURE_SUBSCRIPTION_ID` and ensures `rg-synqra-scholar` exists in `southeastasia`.
+2. Reconciles Microsoft Entra ID registrations (`synqra-scholar-api` with `api://<appId>` audience + secretless `synqra-scholar-spa` configured with PKCE redirect URIs for `https://synqra-scholar.pages.dev` and `http://localhost:5173`).
+3. Connects to Neon PostgreSQL over TLS and executes `CREATE EXTENSION IF NOT EXISTS vector;`.
+4. Ensures Cloudflare R2 bucket `synqra-documents` (`--location apac`) and Cloudflare Pages project `synqra-scholar` (`--production-branch main`) exist via Wrangler.
+5. Writes a mode-`0600` temporary parameter file (cleaned up via `trap ... EXIT`), runs `az deployment group what-if`, and applies `infra/azure/main.bicep`.
+6. Triggers `synqra-migration-job` (`alembic upgrade head`) and prints the non-secret `API Endpoint`, `Worker Job`, `Migration Job`, and `Entra` identifiers needed for GitHub Actions.
 
-This migration **re-embeds text with the configured Azure OpenAI embedding deployment**. Do
-not copy Milvus vectors directly: vectors from different embedding models are not
-interchangeable even when their dimensions happen to match. Set `MODEL_PROVIDER=azure_openai`,
-`VECTOR_STORE_BACKEND=azure_ai_search`, the Azure model/search settings, the source Milvus
-connection, and the same `EMBEDDING_DIMENSION` expected by the target indexes.
+---
 
-```sh
-uv run python -m app.operations.migrate_vector_indexes \
-  --collection both --max-chunks 20
-uv run python -m app.operations.migrate_vector_indexes \
-  --collection both --max-chunks 20 --execute
+## 4. GitHub Actions CI & Secretless OIDC Release
+
+### 4.1 Continuous Integration (`.github/workflows/ci.yml`)
+
+On every pull request and push to `main` or `develop`, `ci.yml` executes:
+
+- **`backend-checks`:** `ruff check app tests`, `alembic upgrade head && alembic check`, `pytest`, `python -m app.evaluation --mode offline --compare evaluation/baseline.json`, and `python -m app.evaluation.research_runner`.
+- **`frontend-checks`:** `npm ci && npm run build` (`tsc --noEmit && vite build`) in `web/`.
+- **`docs-build`:** `mkdocs build --strict` (plus Pages artifact upload on `main`/`develop`).
+- **`publish-ghcr` (`main` pushes only):** Builds and pushes `ghcr.io/<owner>/<repo>:<sha>` and `:latest` using the built-in `GITHUB_TOKEN` (`packages: write`) at **$0 registry cost**.
+
+### 4.2 Production Release Workflow (`.github/workflows/deploy-azure.yml`)
+
+Configure a protected GitHub Environment named **`azure-production`** with an Entra ID Federated Identity Credential (`issuer: https://token.actions.githubusercontent.com`, `audience: api://AzureADTokenExchange`, `subject: repo:<owner>/<repo>:environment:azure-production`) granted Contributor/Container Apps operator access on `rg-synqra-scholar`—**no long-lived Azure client secret is stored in GitHub**.
+
+Set these **Environment Variables** in `azure-production`:
+
+| Variable | Example Value |
+| :--- | :--- |
+| `AZURE_CLIENT_ID` | `<federated-deployment-app-client-id>` |
+| `AZURE_TENANT_ID` | `<entra-tenant-id>` |
+| `AZURE_SUBSCRIPTION_ID` | `<azure-subscription-id>` |
+| `AZURE_RESOURCE_GROUP` | `rg-synqra-scholar` |
+| `AZURE_API_CONTAINER_APP` | `synqra-api` |
+| `AZURE_WORKER_JOB` | `synqra-worker-job` |
+| `AZURE_MIGRATION_JOB` | `synqra-migration-job` |
+| `GHCR_IMAGE` | `ghcr.io/nithishkumar2022020/rag_backend` |
+| `CLOUDFLARE_ACCOUNT_ID` | `<cloudflare-account-id>` |
+| `CLOUDFLARE_PAGES_PROJECT` | `synqra-scholar` (optional; defaults to `synqra-scholar`) |
+
+Set this **Environment Secret** in `azure-production`:
+
+- `CLOUDFLARE_API_TOKEN`: Scoped Cloudflare API token with **Cloudflare Pages: Edit** permission.
+
+When triggered via **Actions -> Deploy Forever-$0 Production (ACA + Cloudflare Pages) -> Run workflow** (optionally specifying an immutable `image_tag`, defaulting to `${{ github.sha }}`):
+
+1. **`deploy-backend`** validates variables, compiles `infra/azure/main.bicep` with `az bicep build` as a safety gate, signs in via `azure/login@v2` OIDC, updates and executes `synqra-migration-job` polling until `Succeeded`, updates `synqra-worker-job` and `synqra-api` (`--min-replicas 0 --max-replicas 2`), verifies `https://<fqdn>/health` and `https://<fqdn>/api/v1/public/orchestrator-health`, and exports `api_url`.
+2. **`deploy-website`** builds `web/` with `VITE_API_BASE_URL=${{ needs.deploy-backend.outputs.api_url }}` and deploys `web/dist` to Cloudflare Pages via `npx wrangler pages deploy`.
+
+---
+
+## 5. Safe Teardown & Cleanup (`./infra/teardown.sh`)
+
+To remove all Azure compute and observability resources cleanly:
+
+```bash
+# Preview actions without deleting anything
+./infra/teardown.sh --dry-run
+
+# Delete Azure Resource Group rg-synqra-scholar asynchronously
+./infra/teardown.sh --yes
+
+# Also stop local Docker Compose containers and delete local volumes
+./infra/teardown.sh --yes --local-docker
 ```
 
-For Entra mode, include `--owner-mapping /secure/path/owner-map.csv`. The mapping is applied to
-PDF chunk ownership before indexing; research evidence retains its workspace IDs, while the
-SQL migration maps workspace ownership. Index writes preserve source IDs and can be retried.
-The source Milvus collections are never deleted. Re-run a dry-run after the pilot and before
-the full copy.
+By design, `teardown.sh` **does not** automatically wipe persistent external data stores (Neon PostgreSQL databases, Cloudflare R2 PDF buckets, Cloudflare Pages projects, or Entra ID app registrations) so user research corpora cannot be destroyed by a single mistyped flag; instead, it prints the exact Wrangler, Azure CLI, and Neon console commands if full data decommissioning is desired.
 
-### Identity and access cutover
+---
 
-Cognito and Entra subject identifiers are not equivalent. Switching `IDENTITY_PROVIDER` without
-an audited mapping can make previously owned documents inaccessible or, worse, associate them
-with the wrong account. The API trusts only the verified token subject; migration must map
-`research_workspaces.owner_sub` and PDF `owner_id` values before Entra traffic is enabled.
-The mapping CSV contains sensitive account-linkage data: store it securely, restrict access,
-and remove it from the migration host after verification.
+## 6. Local Template & Script Verification
 
-Entra does not import Cognito passwords. Plan account invitation, verified identity linking,
-or password reset separately. Keep Cognito authentication and the old deployment available
-until users can sign in and their document/workspace access is verified.
-
-## Cutover acceptance and rollback
-
-Before sending production traffic to Azure:
-
-1. Confirm the infrastructure what-if, Azure roles, managed-identity access, and Key Vault
-   references. Verify network access to the private PostgreSQL server from each Container App.
-2. Run unit tests, Ruff, the full test suite, strict documentation build, and the Bicep compile.
-3. Run Alembic migrations and verify all research tables in PostgreSQL.
-4. Pilot R2 object copy, SQL copy, and **re-embedding** into Search. Check object counts and
-   representative document ownership, filters, citations, research evidence, and exports.
-5. Test Entra tokens for expected tenant/audience and verify unauthorized users cannot retrieve
-   other users' documents or workspaces.
-6. Test ingestion, retrieval, research worker leases/retries, database recovery, telemetry,
-   resource health, backup restore, and API health through HTTPS.
-7. Obtain an explicit cutover approval. Retain old services and backups until the rollback
-   window expires.
-
-Rollback should route requests to the still-running previous deployment and restore its
-original provider configuration. Do not reverse-copy Azure Search vectors into Milvus as if
-they were Gemini vectors: re-embed with the original model or restore a source snapshot.
-Database rollback requires a deliberate write-reconciliation plan; switching traffic alone
-does not copy writes made after cutover back to the old database.
-
-## Local validation
-
-```sh
-uv run python -m pytest
-uv run ruff check app tests
-uv run mkdocs build --strict
+```bash
+bash -n infra/setup.sh infra/teardown.sh
+./infra/teardown.sh --dry-run
 az bicep build --file infra/azure/main.bicep --outfile /tmp/main.json
 ```
-
-These checks validate code and template shape only. Live identity, quota, network,
-managed-identity role propagation, data integrity, and recovery require a provisioned Azure
-test environment.

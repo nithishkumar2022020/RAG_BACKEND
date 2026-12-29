@@ -1,5 +1,5 @@
-site_name: PDF RAG
-site_description: Architecture, API, operations, Azure migration, and learning guide for the PDF RAG project
+site_name: SYNQRA Scholar
+site_description: Forever-$0 Production Website & Agentic RAG Research Studio — Architecture, API, Evaluation, Cloud Operations, and Interview Guide
 site_url: https://nithishkumar2022020.github.io/RAG_BACKEND/
 repo_url: https://github.com/nithishkumar2022020/RAG_BACKEND
 
@@ -29,18 +29,19 @@ theme:
 
 nav:
   - Home: index.md
-  - Project guide: PROJECT_DOCUMENTATION.md
-  - Interview guide: INTERVIEW_GUIDE.md
-  - Learning roadmap: LEARNING_ROADMAP.md
-  - Evaluation guide: EVALUATION.md
-  - Research Agent: RESEARCH_AGENT.md
-  - Azure migration: AZURE_MIGRATION.md
-  - Issues and solutions: ISSUES_AND_SOLUTIONS.md
+  - Project Guide: PROJECT_DOCUMENTATION.md
+  - Research Studio & Agent: RESEARCH_AGENT.md
+  - Evaluation Guide: EVALUATION.md
+  - Forever-$0 Cloud & Operations: AZURE_MIGRATION.md
+  - Interview Guide: INTERVIEW_GUIDE.md
+  - Learning Roadmap: LEARNING_ROADMAP.md
+  - Issues & Solutions: ISSUES_AND_SOLUTIONS.md
 
 markdown_extensions:
   - admonition
   - attr_list
   - md_in_html
+  - tables
   - pymdownx.details
   - pymdownx.emoji:
       emoji_index: !!python/name:material.extensions.emoji.twemoji

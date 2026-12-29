@@ -1,83 +1,89 @@
-name: Deploy to Azure
+name: Deploy Forever-$0 Production (ACA + Cloudflare Pages)
 
 on:
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "GHCR image tag to deploy (leave empty to deploy current workflow commit SHA)"
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: read
-  id-token: write
 
 concurrency:
   group: deploy-production-azure
   cancel-in-progress: false
 
 jobs:
-  deploy:
-    name: Build and deploy Azure Container Apps
+  deploy-backend:
+    name: Deploy scale-to-zero ACA API & jobs
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
     environment: azure-production
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      api_url: ${{ steps.verify-health.outputs.api_url }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Validate required deployment variables
+      - name: Validate required deployment variables and resolve GHCR image
+        id: config
         env:
           AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
           AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
-          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
           AZURE_API_CONTAINER_APP: ${{ vars.AZURE_API_CONTAINER_APP }}
-          AZURE_WORKER_CONTAINER_APP: ${{ vars.AZURE_WORKER_CONTAINER_APP }}
+          AZURE_WORKER_JOB: ${{ vars.AZURE_WORKER_JOB }}
           AZURE_MIGRATION_JOB: ${{ vars.AZURE_MIGRATION_JOB }}
+          GHCR_IMAGE: ${{ vars.GHCR_IMAGE }}
+          INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
         run: |
           set -euo pipefail
           [[ -n "$AZURE_CLIENT_ID" ]] || { echo "Missing AZURE_CLIENT_ID"; exit 1; }
           [[ -n "$AZURE_TENANT_ID" ]] || { echo "Missing AZURE_TENANT_ID"; exit 1; }
           [[ -n "$AZURE_SUBSCRIPTION_ID" ]] || { echo "Missing AZURE_SUBSCRIPTION_ID"; exit 1; }
           [[ -n "$AZURE_RESOURCE_GROUP" ]] || { echo "Missing AZURE_RESOURCE_GROUP"; exit 1; }
-          [[ -n "$AZURE_ACR_NAME" ]] || { echo "Missing AZURE_ACR_NAME"; exit 1; }
           [[ -n "$AZURE_API_CONTAINER_APP" ]] || { echo "Missing AZURE_API_CONTAINER_APP"; exit 1; }
-          [[ -n "$AZURE_WORKER_CONTAINER_APP" ]] || { echo "Missing AZURE_WORKER_CONTAINER_APP"; exit 1; }
+          [[ -n "$AZURE_WORKER_JOB" ]] || { echo "Missing AZURE_WORKER_JOB"; exit 1; }
           [[ -n "$AZURE_MIGRATION_JOB" ]] || { echo "Missing AZURE_MIGRATION_JOB"; exit 1; }
+          [[ -n "$GHCR_IMAGE" ]] || { echo "Missing GHCR_IMAGE (e.g. ghcr.io/<owner>/<repo>)"; exit 1; }
 
-      - name: Compile Azure infrastructure template
+          resolved_tag="${INPUT_IMAGE_TAG:-$GITHUB_SHA}"
+          [[ "$resolved_tag" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "Invalid image_tag format"; exit 1; }
+          echo "image=${GHCR_IMAGE}:${resolved_tag}" >> "$GITHUB_OUTPUT"
+
+      - name: Compile Bicep infrastructure template safety gate
         run: |
+          set -euo pipefail
           az bicep install
           az bicep build --file infra/azure/main.bicep --outfile "$RUNNER_TEMP/main.json"
 
-      - name: Sign in to Azure with GitHub OIDC
+      - name: Sign in to Azure via OIDC (secretless)
         uses: azure/login@v2
         with:
           client-id: ${{ vars.AZURE_CLIENT_ID }}
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and publish the commit image
-        env:
-          AZURE_ACR_NAME: ${{ vars.AZURE_ACR_NAME }}
-        run: |
-          set -euo pipefail
-          registry="$(az acr show --name "$AZURE_ACR_NAME" --query loginServer --output tsv)"
-          image="$registry/rag-backend:${GITHUB_SHA}"
-          az acr login --name "$AZURE_ACR_NAME"
-          docker buildx build --platform linux/amd64 --tag "$image" --push .
-          echo "image=$image" >> "$GITHUB_ENV"
-
-      - name: Update the migration job and apply database migrations
+      - name: Update migration job and apply Alembic schema migrations
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
           AZURE_MIGRATION_JOB: ${{ vars.AZURE_MIGRATION_JOB }}
+          IMAGE: ${{ steps.config.outputs.image }}
         run: |
           set -euo pipefail
           az containerapp job update \
             --name "$AZURE_MIGRATION_JOB" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
-            --image "$image"
+            --image "$IMAGE" \
+            --output none
+
           execution="$(az containerapp job start \
             --name "$AZURE_MIGRATION_JOB" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
@@ -86,6 +92,7 @@ jobs:
             echo "Azure did not return a migration execution name."
             exit 1
           fi
+
           for ((attempt = 1; attempt <= 90; attempt++)); do
             status="$(az containerapp job execution show \
               --name "$execution" \
@@ -93,40 +100,46 @@ jobs:
               --resource-group "$AZURE_RESOURCE_GROUP" \
               --query properties.status --output tsv)"
             case "$status" in
-              Succeeded) exit 0 ;;
+              Succeeded)
+                echo "Migration execution $execution succeeded."
+                exit 0
+                ;;
               Failed|Stopped)
                 echo "Database migration job ended with status: $status"
                 exit 1
                 ;;
-              *) sleep 10 ;;
+              *)
+                sleep 10
+                ;;
             esac
           done
           echo "Database migration job did not finish within 15 minutes."
           exit 1
 
-      - name: Deploy API and research worker
+      - name: Roll out GHCR image to on-demand worker job and scale-to-zero API
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+          AZURE_WORKER_JOB: ${{ vars.AZURE_WORKER_JOB }}
           AZURE_API_CONTAINER_APP: ${{ vars.AZURE_API_CONTAINER_APP }}
-          AZURE_WORKER_CONTAINER_APP: ${{ vars.AZURE_WORKER_CONTAINER_APP }}
+          IMAGE: ${{ steps.config.outputs.image }}
         run: |
           set -euo pipefail
-          az containerapp update \
-            --name "$AZURE_API_CONTAINER_APP" \
+          az containerapp job update \
+            --name "$AZURE_WORKER_JOB" \
             --resource-group "$AZURE_RESOURCE_GROUP" \
-            --image "$image"
-          az containerapp update \
-            --name "$AZURE_WORKER_CONTAINER_APP" \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --image "$image"
-          az containerapp ingress enable \
-            --name "$AZURE_API_CONTAINER_APP" \
-            --resource-group "$AZURE_RESOURCE_GROUP" \
-            --type external \
-            --target-port 8000 \
-            --transport auto
+            --image "$IMAGE" \
+            --output none
 
-      - name: Verify API health endpoint
+          az containerapp update \
+            --name "$AZURE_API_CONTAINER_APP" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --image "$IMAGE" \
+            --min-replicas 0 \
+            --max-replicas 2 \
+            --output none
+
+      - name: Verify API health and LLM orchestrator telemetry
+        id: verify-health
         env:
           AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
           AZURE_API_CONTAINER_APP: ${{ vars.AZURE_API_CONTAINER_APP }}
@@ -137,5 +150,58 @@ jobs:
             --resource-group "$AZURE_RESOURCE_GROUP" \
             --query properties.configuration.ingress.fqdn --output tsv)"
           [[ -n "$fqdn" ]] || { echo "Azure API ingress FQDN is unavailable."; exit 1; }
-          curl --fail --show-error --retry 12 --retry-connrefused --retry-delay 5 \
-            "https://$fqdn/health"
+
+          api_url="https://$fqdn"
+          curl --fail --show-error --retry 10 --retry-connrefused --retry-delay 5 \
+            "$api_url/health"
+          curl --fail --show-error --retry 10 --retry-connrefused --retry-delay 5 \
+            "$api_url/api/v1/public/orchestrator-health"
+
+          echo "api_url=$api_url" >> "$GITHUB_OUTPUT"
+
+  deploy-website:
+    name: Build & deploy SPA to Cloudflare Pages
+    needs: deploy-backend
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: azure-production
+      url: https://${{ vars.CLOUDFLARE_PAGES_PROJECT || 'synqra-scholar' }}.pages.dev
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Validate Cloudflare Pages credentials
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$CLOUDFLARE_API_TOKEN" ]] || { echo "Missing secret CLOUDFLARE_API_TOKEN"; exit 1; }
+          [[ -n "$CLOUDFLARE_ACCOUNT_ID" ]] || { echo "Missing CLOUDFLARE_ACCOUNT_ID"; exit 1; }
+
+      - name: Build production SPA bundle bound to live ACA API
+        env:
+          VITE_API_BASE_URL: ${{ needs.deploy-backend.outputs.api_url }}
+        run: npm ci && npm run build
+
+      - name: Deploy web/dist to Cloudflare Pages
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ vars.CLOUDFLARE_ACCOUNT_ID || secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_PAGES_PROJECT: ${{ vars.CLOUDFLARE_PAGES_PROJECT }}
+        run: |
+          set -euo pipefail
+          npx --yes wrangler pages deploy dist \
+            --project-name "${CLOUDFLARE_PAGES_PROJECT:-synqra-scholar}" \
+            --branch main

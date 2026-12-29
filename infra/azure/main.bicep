@@ -1,91 +1,208 @@
 targetScope = 'resourceGroup'
 
-@description('Lowercase letters, numbers, and hyphens; used as the resource-name prefix.')
+// ============================================================================
+// SYNQRA Scholar — Forever-$0 Azure Resource Group Template
+// ============================================================================
+// Default region: southeastasia (paired with Neon Singapore ap-southeast-1).
+//
+// ZERO PAID TRAPS BY DESIGN:
+// - NO Azure AI Search, NO Azure OpenAI, NO Azure Container Registry (ACR),
+//   NO Azure Database for PostgreSQL, NO Azure Blob Storage, NO VNet / Private
+//   DNS Zones, and NO Azure Key Vault. Every one of those incurs recurring
+//   charges immediately or after 30-day / 12-month promotional windows expire.
+// - Compute runs exclusively on Azure Container Apps Consumption (Always-Free
+//   monthly grant: 180,000 vCPU-seconds + 360,000 GiB-seconds + 2M requests)
+//   with minReplicas: 0 on the API and Manual on-demand Jobs (--drain-and-exit)
+//   for background research and schema migrations ($0.00 idle cost).
+// - Logs route to a PerGB2018 Log Analytics Workspace hard-capped at
+//   0.15 GB/day (~4.5 GB / 30 days), strictly under the 5 GB/mo Always-Free tier.
+// ============================================================================
+
+@description('Lowercase letters, numbers, and hyphens used as the resource name prefix.')
 @minLength(3)
 @maxLength(16)
-param environmentName string
+param environmentName string = 'synqra'
 
-@description('Entra tenant ID used by the API to validate user access tokens.')
+@description('Azure region for all resources. Defaults to southeastasia near Neon Singapore (ap-southeast-1).')
+param location string = 'southeastasia'
+
+@description('Container image pulled from GitHub Container Registry (GHCR) instead of paid ACR.')
+param containerImage string = 'ghcr.io/nithishkumar2022020/rag_backend:latest'
+
+@description('Optional GHCR username when pulling from a private GHCR package. Leave empty for public GHCR images.')
+param ghcrUsername string = ''
+
+@description('Optional GHCR read-only personal access token (read:packages) when pulling from a private GHCR package.')
+@secure()
+param ghcrReadToken string = ''
+
+@description('Microsoft Entra ID tenant GUID (Always-Free up to 50,000 MAUs).')
+@minLength(1)
 param entraTenantId string
 
-@description('Audience/application ID URI for the API registration in Entra.')
+@description('Microsoft Entra ID API audience / Application ID URI (for example, api://<client-id>).')
+@minLength(1)
 param entraApiAudience string
 
-@description('Exact browser origins allowed to call the API.')
+@description('Microsoft Entra ID SPA public client ID used by the Cloudflare Pages frontend (PKCE).')
+param entraSpaClientId string = ''
+
+@description('Explicit browser origins allowed by CORS (for example, ["https://synqra-scholar.pages.dev"]). Never "*".')
 param corsAllowedOrigins array = []
 
-@description('PostgreSQL administrator login. Use a dedicated deployment account.')
-param postgresAdminUsername string
-
+@description('Neon Serverless PostgreSQL connection URL in Singapore (postgresql+psycopg://...?sslmode=require).')
 @secure()
-param postgresAdminPassword string
+@minLength(1)
+param researchDatabaseUrl string
 
-@description('Least-privilege PostgreSQL role used by the API and research worker.')
-param postgresAppUsername string = 'rag_app'
-
+@description('Master key (>=32 random characters) for HKDF + AES-256-GCM server-side BYOK vault encryption.')
 @secure()
-param postgresAppPassword string
+@minLength(32)
+param byokMasterKey string
 
-@description('Separate role used only by the migration job to apply Alembic changes.')
-param postgresMigratorUsername string = 'rag_migrator'
-
+@description('Comma-separated Google AI Studio Gemini API keys for embeddings and primary generation.')
 @secure()
-param postgresMigratorPassword string
+@minLength(1)
+param geminiApiKeys string
 
-@description('Container image used for initial resource creation. The manual deployment workflow replaces it.')
-param containerImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Optional comma-separated Groq API keys for zero-downtime free-tier failover and sub-agent fanout.')
+@secure()
+param groqApiKeys string = ''
 
-@description('Azure OpenAI chat deployment name.')
-param generationDeployment string = 'gpt-4o-mini'
+@description('Optional comma-separated Cerebras API keys for zero-downtime free-tier failover.')
+@secure()
+param cerebrasApiKeys string = ''
 
-@description('Azure OpenAI embedding deployment name.')
-param embeddingDeployment string = 'text-embedding-3-small'
+@description('Optional comma-separated OpenRouter API keys for free-model fallback.')
+@secure()
+param openrouterApiKeys string = ''
 
-@description('Azure OpenAI model region. Availability and quota are subscription-specific.')
-param openAiLocation string = resourceGroup().location
+@description('Cloudflare Account ID owning the Forever-Free 10 GB R2 bucket.')
+@minLength(1)
+param r2AccountId string
 
-@description('Azure AI Search SKU; confirm quota and regional availability before deployment.')
-@allowed([
-  'basic'
-  'standard'
-])
-param searchSku string = 'basic'
+@description('Cloudflare R2 bucket name used for raw PDF/DOCX/TXT storage ($0 egress).')
+@minLength(1)
+param r2Bucket string = 'synqra-documents'
 
-@description('PostgreSQL compute SKU; tune for the expected workload before production.')
-param postgresSkuName string = 'Standard_B1ms'
+@description('Object key prefix inside the Cloudflare R2 bucket.')
+param r2Prefix string = 'documents'
 
-var suffix = uniqueString(resourceGroup().id, environmentName)
-var baseName = toLower(replace('${environmentName}${suffix}', '-', ''))
-var registryName = take(baseName, 50)
-var storageName = take(baseName, 24)
-var searchName = take('${environmentName}-search-${suffix}', 60)
-var openAiName = take('${environmentName}-openai-${suffix}', 64)
-var vaultName = take('${environmentName}-kv-${suffix}', 24)
-var adminVaultName = take('${environmentName}-admin-${suffix}', 24)
-var postgresName = take('${environmentName}-pg-${suffix}', 63)
-var containerAppsEnvironmentName = take('${environmentName}-aca', 60)
-var apiName = take('${environmentName}-api', 32)
-var workerName = take('${environmentName}-worker', 32)
-var migrationJobName = take('${environmentName}-migration', 32)
-var blobContributorRole = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
-var acrPullRole = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
-var keyVaultSecretsUserRole = '4633458b-17de-408a-b874-0445c86b69e6'
-var cognitiveOpenAiUserRole = '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
-var searchDataContributorRole = '8ebe5a00-799e-43f5-93ac-243d3dce84a7'
-var searchServiceContributorRole = '7ca78c08-252a-4471-8644-bb5ff32d4ba0'
-var runtimePrincipals = [
-  api.identity.principalId
-  worker.identity.principalId
-  migrationJob.identity.principalId
-]
-var applicationPrincipals = [
-  api.identity.principalId
-  worker.identity.principalId
-]
-var runtimeEnvironment = [
+@description('Cloudflare R2 S3-compatible Access Key ID.')
+@secure()
+@minLength(1)
+param r2AccessKeyId string
+
+@description('Cloudflare R2 S3-compatible Secret Access Key.')
+@secure()
+@minLength(1)
+param r2SecretAccessKey string
+
+@description('Optional contact email sent in User-Agent headers to polite scholarly APIs (Crossref, OpenAlex, Semantic Scholar).')
+param researchContactEmail string = ''
+
+@description('Optional email address to deploy a $1.00/mo Azure Consumption Budget with a $0.01 (1%) zero-spend early warning.')
+param budgetAlertEmail string = ''
+
+@description('ISO-8601 start of the current billing month for the optional Azure Consumption Budget (must be YYYY-MM-01T00:00:00Z).')
+param budgetStartDate string = '${utcNow('yyyy-MM')}-01T00:00:00Z'
+
+var suffix = take(uniqueString(resourceGroup().id, environmentName), 6)
+var logWorkspaceName = take('${environmentName}-logs-${suffix}', 63)
+var appInsightsName = take('${environmentName}-insights-${suffix}', 63)
+var containerAppsEnvironmentName = take('${environmentName}-aca-env', 60)
+var apiAppName = take('${environmentName}-api', 32)
+var workerJobResourceName = take('${environmentName}-worker-job', 32)
+var migrationJobResourceName = take('${environmentName}-migration-job', 32)
+
+// Built-in Azure role "Container Apps Jobs Operator" (Microsoft.App/jobs/read + Microsoft.App/jobs/*/action).
+// Scoped strictly to `workerJob` below so `api` can trigger `Microsoft.App/jobs/start/action` on `workerJob`
+// and has zero permissions on `migrationJob`, `api`, `appsEnvironment`, or any other resource in the group,
+// without requiring subscription-level custom role definition write privileges.
+var containerAppsJobsOperatorRoleId = 'b9a307c4-5aa3-4b52-ba60-2b17c136cd7b'
+
+var useGhcrAuth = !empty(ghcrUsername) && !empty(ghcrReadToken)
+var ghcrRegistries = useGhcrAuth
+  ? [
+      {
+        server: 'ghcr.io'
+        username: ghcrUsername
+        passwordSecretRef: 'ghcr-read-token'
+      }
+    ]
+  : []
+
+// Native ACA encrypted secrets eliminate Azure Key Vault per-operation billing while keeping credentials encrypted at rest.
+// Optional provider keys are added only when non-empty because ACA rejects empty-string secret values.
+var runtimeSecrets = concat(
+  [
+    {
+      name: 'research-database-url'
+      value: researchDatabaseUrl
+    }
+    {
+      name: 'byok-master-key'
+      value: byokMasterKey
+    }
+    {
+      name: 'gemini-api-keys'
+      value: geminiApiKeys
+    }
+    {
+      name: 'r2-access-key-id'
+      value: r2AccessKeyId
+    }
+    {
+      name: 'r2-secret-access-key'
+      value: r2SecretAccessKey
+    }
+    {
+      name: 'azure-monitor-connection-string'
+      value: appInsights.properties.ConnectionString
+    }
+  ],
+  !empty(groqApiKeys)
+    ? [
+        {
+          name: 'groq-api-keys'
+          value: groqApiKeys
+        }
+      ]
+    : [],
+  !empty(cerebrasApiKeys)
+    ? [
+        {
+          name: 'cerebras-api-keys'
+          value: cerebrasApiKeys
+        }
+      ]
+    : [],
+  !empty(openrouterApiKeys)
+    ? [
+        {
+          name: 'openrouter-api-keys'
+          value: openrouterApiKeys
+        }
+      ]
+    : [],
+  useGhcrAuth
+    ? [
+        {
+          name: 'ghcr-read-token'
+          value: ghcrReadToken
+        }
+      ]
+    : []
+)
+
+var sharedRuntimeEnv = [
   {
     name: 'APP_ENV'
     value: 'production'
+  }
+  {
+    name: 'PORT'
+    value: '8000'
   }
   {
     name: 'IDENTITY_PROVIDER'
@@ -100,296 +217,117 @@ var runtimeEnvironment = [
     value: entraApiAudience
   }
   {
+    name: 'ENTRA_SPA_CLIENT_ID'
+    value: entraSpaClientId
+  }
+  {
     name: 'CORS_ALLOWED_ORIGINS'
-    value: string(corsAllowedOrigins)
+    value: join(corsAllowedOrigins, ',')
   }
   {
-    name: 'MODEL_PROVIDER'
-    value: 'azure_openai'
+    name: 'AZURE_SUBSCRIPTION_ID'
+    value: subscription().subscriptionId
   }
   {
-    name: 'AZURE_OPENAI_ENDPOINT'
-    value: openAi.properties.endpoint
+    name: 'AZURE_RESOURCE_GROUP'
+    value: resourceGroup().name
   }
   {
-    name: 'AZURE_OPENAI_GENERATION_DEPLOYMENT'
-    value: generationDeployment
-  }
-  {
-    name: 'AZURE_OPENAI_EMBEDDING_DEPLOYMENT'
-    value: embeddingDeployment
-  }
-  {
-    name: 'AZURE_OPENAI_USE_MANAGED_IDENTITY'
-    value: 'true'
-  }
-  {
-    name: 'EMBEDDING_DIMENSION'
-    value: '768'
-  }
-  {
-    name: 'VECTOR_STORE_BACKEND'
-    value: 'azure_ai_search'
-  }
-  {
-    name: 'AZURE_AI_SEARCH_ENDPOINT'
-    value: 'https://${searchName}.search.windows.net'
-  }
-  {
-    name: 'AZURE_AI_SEARCH_USE_MANAGED_IDENTITY'
-    value: 'true'
-  }
-  {
-    name: 'AZURE_AI_SEARCH_CREATE_INDEXES'
-    value: 'true'
+    name: 'AZURE_WORKER_JOB_NAME'
+    value: workerJobResourceName
   }
   {
     name: 'DOCUMENT_STORAGE_BACKEND'
-    value: 'azure_blob'
+    value: 'r2'
   }
   {
-    name: 'AZURE_STORAGE_ACCOUNT_URL'
-    value: 'https://${storageName}.blob.core.windows.net'
+    name: 'R2_ACCOUNT_ID'
+    value: r2AccountId
   }
   {
-    name: 'AZURE_STORAGE_CONTAINER'
-    value: 'documents'
+    name: 'R2_BUCKET'
+    value: r2Bucket
   }
   {
-    name: 'AZURE_STORAGE_PREFIX'
-    value: 'documents'
+    name: 'R2_PREFIX'
+    value: r2Prefix
   }
   {
-    name: 'AZURE_STORAGE_USE_MANAGED_IDENTITY'
-    value: 'true'
+    name: 'R2_ACCESS_KEY_ID'
+    secretRef: 'r2-access-key-id'
+  }
+  {
+    name: 'R2_SECRET_ACCESS_KEY'
+    secretRef: 'r2-secret-access-key'
+  }
+  {
+    name: 'RESEARCH_DATABASE_URL'
+    secretRef: 'research-database-url'
+  }
+  {
+    name: 'BYOK_MASTER_KEY'
+    secretRef: 'byok-master-key'
+  }
+  {
+    name: 'GEMINI_API_KEYS'
+    secretRef: 'gemini-api-keys'
+  }
+  !empty(groqApiKeys)
+    ? {
+        name: 'GROQ_API_KEYS'
+        secretRef: 'groq-api-keys'
+      }
+    : {
+        name: 'GROQ_API_KEYS'
+        value: ''
+      }
+  !empty(cerebrasApiKeys)
+    ? {
+        name: 'CEREBRAS_API_KEYS'
+        secretRef: 'cerebras-api-keys'
+      }
+    : {
+        name: 'CEREBRAS_API_KEYS'
+        value: ''
+      }
+  !empty(openrouterApiKeys)
+    ? {
+        name: 'OPENROUTER_API_KEYS'
+        secretRef: 'openrouter-api-keys'
+      }
+    : {
+        name: 'OPENROUTER_API_KEYS'
+        value: ''
+      }
+  {
+    name: 'AZURE_MONITOR_CONNECTION_STRING'
+    secretRef: 'azure-monitor-connection-string'
+  }
+  {
+    name: 'RESEARCH_CONTACT_EMAIL'
+    value: researchContactEmail
   }
 ]
 
-resource network 'Microsoft.Network/virtualNetworks@2023-11-01' = {
-  name: '${environmentName}-vnet'
-  location: resourceGroup().location
-  properties: {
-    addressSpace: {
-      addressPrefixes: [
-        '10.42.0.0/16'
-      ]
-    }
-  }
-}
-
-resource acaSubnet 'Microsoft.Network/virtualNetworks/subnets@2023-11-01' = {
-  parent: network
-  name: 'aca-infrastructure'
-  properties: {
-    addressPrefix: '10.42.0.0/23'
-    delegations: [
-      {
-        name: 'container-apps'
-        properties: {
-          serviceName: 'Microsoft.App/environments'
-        }
-      }
-    ]
-  }
-}
-
-resource postgresSubnet 'Microsoft.Network/virtualNetworks/subnets@2023-11-01' = {
-  parent: network
-  name: 'postgres'
-  properties: {
-    addressPrefix: '10.42.2.0/28'
-    delegations: [
-      {
-        name: 'postgres-flexible-server'
-        properties: {
-          serviceName: 'Microsoft.DBforPostgreSQL/flexibleServers'
-        }
-      }
-    ]
-  }
-}
-
-resource postgresDns 'Microsoft.Network/privateDnsZones@2020-06-01' = {
-  name: 'private.postgres.database.azure.com'
-  location: 'global'
-}
-
-resource postgresDnsLink 'Microsoft.Network/privateDnsZones/virtualNetworkLinks@2020-06-01' = {
-  parent: postgresDns
-  name: '${environmentName}-vnet-link'
-  location: 'global'
-  properties: {
-    registrationEnabled: false
-    virtualNetwork: {
-      id: network.id
-    }
-  }
-}
-
-resource postgres 'Microsoft.DBforPostgreSQL/flexibleServers@2023-12-01-preview' = {
-  name: postgresName
-  location: resourceGroup().location
-  sku: {
-    name: postgresSkuName
-    tier: 'Burstable'
-  }
-  properties: {
-    administratorLogin: postgresAdminUsername
-    administratorLoginPassword: postgresAdminPassword
-    version: '16'
-    storage: {
-      storageSizeGB: 32
-      autoGrow: 'Enabled'
-    }
-    backup: {
-      backupRetentionDays: 7
-      geoRedundantBackup: 'Disabled'
-    }
-    network: {
-      delegatedSubnetResourceId: postgresSubnet.id
-      privateDnsZoneArmResourceId: postgresDns.id
-      publicNetworkAccess: 'Disabled'
-    }
-    highAvailability: {
-      mode: 'Disabled'
-    }
-  }
-  dependsOn: [
-    postgresDnsLink
-  ]
-}
-
-resource researchDatabase 'Microsoft.DBforPostgreSQL/flexibleServers/databases@2022-12-01' = {
-  parent: postgres
-  name: 'research'
-  properties: {
-    charset: 'UTF8'
-    collation: 'en_US.utf8'
-  }
-}
-
-resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
-  name: storageName
-  location: resourceGroup().location
-  sku: {
-    name: 'Standard_GRS'
-  }
-  kind: 'StorageV2'
-  properties: {
-    allowBlobPublicAccess: false
-    allowSharedKeyAccess: false
-    minimumTlsVersion: 'TLS1_2'
-    supportsHttpsTrafficOnly: true
-  }
-}
-
-resource documentsContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
-  parent: blobService
-  name: 'documents'
-  properties: {
-    publicAccess: 'None'
-  }
-}
-
-resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
-  parent: storage
-  name: 'default'
-}
-
-resource search 'Microsoft.Search/searchServices@2023-11-01' = {
-  name: searchName
-  location: resourceGroup().location
-  sku: {
-    name: searchSku
-  }
-  identity: {
-    type: 'SystemAssigned'
-  }
-  properties: {
-    replicaCount: 1
-    partitionCount: 1
-    hostingMode: 'default'
-    publicNetworkAccess: 'Enabled'
-    disableLocalAuth: true
-  }
-}
-
-resource openAi 'Microsoft.CognitiveServices/accounts@2023-05-01' = {
-  name: openAiName
-  location: openAiLocation
-  kind: 'OpenAI'
-  sku: {
-    name: 'S0'
-  }
-  identity: {
-    type: 'SystemAssigned'
-  }
-  properties: {
-    customSubDomainName: openAiName
-    publicNetworkAccess: 'Enabled'
-    disableLocalAuth: true
-  }
-}
-
-resource chatDeployment 'Microsoft.CognitiveServices/accounts/deployments@2023-05-01' = {
-  parent: openAi
-  name: generationDeployment
-  sku: {
-    name: 'GlobalStandard'
-    capacity: 10
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'gpt-4o-mini'
-      version: '2024-07-18'
-    }
-    versionUpgradeOption: 'OnceNewDefaultVersionAvailable'
-  }
-}
-
-resource embeddingModelDeployment 'Microsoft.CognitiveServices/accounts/deployments@2023-05-01' = {
-  parent: openAi
-  name: embeddingDeployment
-  sku: {
-    name: 'Standard'
-    capacity: 10
-  }
-  properties: {
-    model: {
-      format: 'OpenAI'
-      name: 'text-embedding-3-small'
-      version: '1'
-    }
-    versionUpgradeOption: 'OnceNewDefaultVersionAvailable'
-  }
-}
-
-resource registry 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
-  name: registryName
-  location: resourceGroup().location
-  sku: {
-    name: 'Basic'
-  }
-  properties: {
-    adminUserEnabled: false
-  }
-}
-
+// 1. Hard-Capped Log Analytics Workspace (0.15 GB/day * 31d = 4.65 GB/mo < 5.0 GB/mo Always-Free grant)
 resource logWorkspace 'Microsoft.OperationalInsights/workspaces@2022-10-01' = {
-  name: '${environmentName}-logs'
-  location: resourceGroup().location
+  name: logWorkspaceName
+  location: location
   properties: {
     sku: {
       name: 'PerGB2018'
     }
     retentionInDays: 30
+    workspaceCapping: {
+      dailyQuotaGb: json('0.15')
+    }
   }
 }
 
+// 2. Workspace-Backed Application Insights for OpenTelemetry Traces & Metrics
 resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
-  name: '${environmentName}-insights'
-  location: resourceGroup().location
+  name: appInsightsName
+  location: location
   kind: 'web'
   properties: {
     Application_Type: 'web'
@@ -398,94 +336,17 @@ resource appInsights 'Microsoft.Insights/components@2020-02-02' = {
   }
 }
 
-resource keyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
-  name: vaultName
-  location: resourceGroup().location
-  properties: {
-    tenantId: subscription().tenantId
-    sku: {
-      family: 'A'
-      name: 'standard'
-    }
-    enableRbacAuthorization: true
-    enableSoftDelete: true
-    softDeleteRetentionInDays: 90
-    publicNetworkAccess: 'Enabled'
-  }
-}
-
-resource adminKeyVault 'Microsoft.KeyVault/vaults@2023-07-01' = {
-  name: adminVaultName
-  location: resourceGroup().location
-  properties: {
-    tenantId: subscription().tenantId
-    sku: {
-      family: 'A'
-      name: 'standard'
-    }
-    enableRbacAuthorization: true
-    enableSoftDelete: true
-    softDeleteRetentionInDays: 90
-    publicNetworkAccess: 'Enabled'
-  }
-}
-
-resource researchDatabaseSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
-  parent: keyVault
-  name: 'research-database-url'
-  properties: {
-    value: 'postgresql+psycopg://${postgresAppUsername}:${uriComponent(postgresAppPassword)}@${postgres.properties.fullyQualifiedDomainName}:5432/research?sslmode=require'
-  }
-  dependsOn: [
-    researchDatabase
-  ]
-}
-
-resource researchDatabaseBootstrapSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
-  parent: adminKeyVault
-  name: 'research-database-url'
-  properties: {
-    value: 'postgresql+psycopg://${postgresAppUsername}:${uriComponent(postgresAppPassword)}@${postgres.properties.fullyQualifiedDomainName}:5432/research?sslmode=require'
-  }
-  dependsOn: [
-    researchDatabase
-  ]
-}
-
-resource migrationDatabaseSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
-  parent: adminKeyVault
-  name: 'migration-database-url'
-  properties: {
-    value: 'postgresql+psycopg://${postgresMigratorUsername}:${uriComponent(postgresMigratorPassword)}@${postgres.properties.fullyQualifiedDomainName}:5432/research?sslmode=require'
-  }
-  dependsOn: [
-    researchDatabase
-  ]
-}
-
-resource postgresAdminSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
-  parent: adminKeyVault
-  name: 'postgres-admin-url'
-  properties: {
-    value: 'postgresql://${postgresAdminUsername}:${uriComponent(postgresAdminPassword)}@${postgres.properties.fullyQualifiedDomainName}:5432/research?sslmode=require'
-  }
-  dependsOn: [
-    researchDatabase
-  ]
-}
-
-resource monitorConnectionSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = {
-  parent: keyVault
-  name: 'azure-monitor-connection-string'
-  properties: {
-    value: appInsights.properties.ConnectionString
-  }
-}
-
+// 3. Serverless Consumption Container Apps Environment (No VNet / Private DNS charges)
 resource appsEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   name: containerAppsEnvironmentName
-  location: resourceGroup().location
+  location: location
   properties: {
+    workloadProfiles: [
+      {
+        name: 'Consumption'
+        workloadProfileType: 'Consumption'
+      }
+    ]
     appLogsConfiguration: {
       destination: 'log-analytics'
       logAnalyticsConfiguration: {
@@ -493,45 +354,59 @@ resource appsEnvironment 'Microsoft.App/managedEnvironments@2024-03-01' = {
         sharedKey: logWorkspace.listKeys().primarySharedKey
       }
     }
-    vnetConfiguration: {
-      infrastructureSubnetId: acaSubnet.id
-    }
   }
 }
 
+// 4. Scale-to-Zero FastAPI Container App (0.5 vCPU / 1.0 GiB, minReplicas: 0, maxReplicas: 2)
 resource api 'Microsoft.App/containerApps@2024-03-01' = {
-  name: apiName
-  location: resourceGroup().location
+  name: apiAppName
+  location: location
   identity: {
     type: 'SystemAssigned'
   }
   properties: {
     managedEnvironmentId: appsEnvironment.id
+    workloadProfileName: 'Consumption'
     configuration: {
       activeRevisionsMode: 'Single'
       ingress: {
-        external: false
+        external: true
         targetPort: 8000
-        transport: 'http'
+        transport: 'auto'
+        allowInsecure: false
+        corsPolicy: !empty(corsAllowedOrigins)
+          ? {
+              allowedOrigins: corsAllowedOrigins
+              allowedMethods: [
+                'GET'
+                'POST'
+                'PUT'
+                'PATCH'
+                'DELETE'
+                'OPTIONS'
+              ]
+              allowedHeaders: [
+                'Authorization'
+                'Content-Type'
+                'Accept'
+                'Idempotency-Key'
+                'X-SYNQRA-BYOK'
+                'traceparent'
+                'tracestate'
+              ]
+              exposeHeaders: [
+                'X-Request-ID'
+                'Retry-After'
+                'traceparent'
+                'tracestate'
+              ]
+              allowCredentials: false
+              maxAge: 600
+            }
+          : null
       }
-      registries: [
-        {
-          server: registry.properties.loginServer
-          identity: 'system'
-        }
-      ]
-      secrets: [
-        {
-          name: 'research-database-url'
-          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/research-database-url'
-          identity: 'system'
-        }
-        {
-          name: 'azure-monitor-connection-string'
-          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/azure-monitor-connection-string'
-          identity: 'system'
-        }
-      ]
+      registries: ghcrRegistries
+      secrets: runtimeSecrets
     }
     template: {
       containers: [
@@ -539,61 +414,85 @@ resource api 'Microsoft.App/containerApps@2024-03-01' = {
           name: 'api'
           image: containerImage
           resources: {
-            cpu: 1
-            memory: '2Gi'
+            cpu: json('0.5')
+            memory: '1.0Gi'
           }
-          env: concat(runtimeEnvironment, [
+          env: concat(sharedRuntimeEnv, [
+            {
+              name: 'WORKER_DISPATCH_MODE'
+              value: 'aca_job'
+            }
             {
               name: 'AZURE_MONITOR_ENABLED'
               value: 'true'
             }
-            {
-              name: 'RESEARCH_DATABASE_URL'
-              secretRef: 'research-database-url'
-            }
-            {
-              name: 'AZURE_MONITOR_CONNECTION_STRING'
-              secretRef: 'azure-monitor-connection-string'
-            }
           ])
+          probes: [
+            {
+              type: 'Liveness'
+              httpGet: {
+                path: '/health'
+                port: 8000
+                scheme: 'HTTP'
+              }
+              initialDelaySeconds: 10
+              periodSeconds: 30
+              timeoutSeconds: 5
+              failureThreshold: 3
+            }
+            {
+              type: 'Readiness'
+              httpGet: {
+                path: '/health'
+                port: 8000
+                scheme: 'HTTP'
+              }
+              initialDelaySeconds: 5
+              periodSeconds: 10
+              timeoutSeconds: 5
+              failureThreshold: 3
+            }
+          ]
         }
       ]
       scale: {
-        minReplicas: 1
-        maxReplicas: 3
+        minReplicas: 0
+        maxReplicas: 2
+        rules: [
+          {
+            name: 'http-concurrency'
+            http: {
+              metadata: {
+                concurrentRequests: '20'
+              }
+            }
+          }
+        ]
       }
     }
   }
 }
 
-resource worker 'Microsoft.App/containerApps@2024-03-01' = {
-  name: workerName
-  location: resourceGroup().location
+// 5. On-Demand Research Worker Job (--drain-and-exit -> 0 idle replicas / $0 idle spend)
+resource workerJob 'Microsoft.App/jobs@2024-03-01' = {
+  name: workerJobResourceName
+  location: location
   identity: {
     type: 'SystemAssigned'
   }
   properties: {
-    managedEnvironmentId: appsEnvironment.id
+    environmentId: appsEnvironment.id
+    workloadProfileName: 'Consumption'
     configuration: {
-      activeRevisionsMode: 'Single'
-      registries: [
-        {
-          server: registry.properties.loginServer
-          identity: 'system'
-        }
-      ]
-      secrets: [
-        {
-          name: 'research-database-url'
-          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/research-database-url'
-          identity: 'system'
-        }
-        {
-          name: 'azure-monitor-connection-string'
-          keyVaultUrl: '${keyVault.properties.vaultUri}secrets/azure-monitor-connection-string'
-          identity: 'system'
-        }
-      ]
+      triggerType: 'Manual'
+      replicaTimeout: 1800
+      replicaRetryLimit: 1
+      manualTriggerConfig: {
+        parallelism: 1
+        replicaCompletionCount: 1
+      }
+      registries: ghcrRegistries
+      secrets: runtimeSecrets
     }
     template: {
       containers: [
@@ -604,74 +503,48 @@ resource worker 'Microsoft.App/containerApps@2024-03-01' = {
             'python'
             '-m'
             'app.research.worker'
+            '--drain-and-exit'
           ]
           resources: {
-            cpu: 1
-            memory: '2Gi'
+            cpu: json('0.5')
+            memory: '1.0Gi'
           }
-          env: concat(runtimeEnvironment, [
+          env: concat(sharedRuntimeEnv, [
+            {
+              name: 'WORKER_DISPATCH_MODE'
+              value: 'manual_only'
+            }
             {
               name: 'AZURE_MONITOR_ENABLED'
               value: 'true'
             }
-            {
-              name: 'RESEARCH_DATABASE_URL'
-              secretRef: 'research-database-url'
-            }
-            {
-              name: 'AZURE_MONITOR_CONNECTION_STRING'
-              secretRef: 'azure-monitor-connection-string'
-            }
           ])
         }
       ]
-      scale: {
-        minReplicas: 1
-        maxReplicas: 1
-      }
     }
   }
 }
 
+// 6. On-Demand Alembic Schema Migration Job
 resource migrationJob 'Microsoft.App/jobs@2024-03-01' = {
-  name: migrationJobName
-  location: resourceGroup().location
+  name: migrationJobResourceName
+  location: location
   identity: {
     type: 'SystemAssigned'
   }
   properties: {
     environmentId: appsEnvironment.id
+    workloadProfileName: 'Consumption'
     configuration: {
       triggerType: 'Manual'
-      replicaTimeout: 1800
+      replicaTimeout: 900
       replicaRetryLimit: 0
       manualTriggerConfig: {
         parallelism: 1
         replicaCompletionCount: 1
       }
-      registries: [
-        {
-          server: registry.properties.loginServer
-          identity: 'system'
-        }
-      ]
-      secrets: [
-        {
-          name: 'research-database-url'
-          keyVaultUrl: '${adminKeyVault.properties.vaultUri}secrets/research-database-url'
-          identity: 'system'
-        }
-        {
-          name: 'postgres-admin-url'
-          keyVaultUrl: '${adminKeyVault.properties.vaultUri}secrets/postgres-admin-url'
-          identity: 'system'
-        }
-        {
-          name: 'migration-database-url'
-          keyVaultUrl: '${adminKeyVault.properties.vaultUri}secrets/migration-database-url'
-          identity: 'system'
-        }
-      ]
+      registries: ghcrRegistries
+      secrets: runtimeSecrets
     }
     template: {
       containers: [
@@ -679,30 +552,22 @@ resource migrationJob 'Microsoft.App/jobs@2024-03-01' = {
           name: 'migration'
           image: containerImage
           command: [
-            'python'
-            '-m'
-            'app.operations.bootstrap_postgres'
+            'alembic'
+            'upgrade'
+            'head'
           ]
           resources: {
-            cpu: 0.5
-            memory: '1Gi'
+            cpu: json('0.5')
+            memory: '1.0Gi'
           }
-          env: concat(runtimeEnvironment, [
+          env: concat(sharedRuntimeEnv, [
+            {
+              name: 'WORKER_DISPATCH_MODE'
+              value: 'manual_only'
+            }
             {
               name: 'AZURE_MONITOR_ENABLED'
               value: 'false'
-            }
-            {
-              name: 'RESEARCH_DATABASE_URL'
-              secretRef: 'research-database-url'
-            }
-            {
-              name: 'POSTGRES_ADMIN_URL'
-              secretRef: 'postgres-admin-url'
-            }
-            {
-              name: 'MIGRATION_DATABASE_URL'
-              secretRef: 'migration-database-url'
             }
           ])
         }
@@ -711,82 +576,68 @@ resource migrationJob 'Microsoft.App/jobs@2024-03-01' = {
   }
 }
 
-resource acrPullAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in runtimePrincipals: {
-  name: guid(registry.id, principalId, acrPullRole)
-  scope: registry
+// 7. Least-Privilege Role Assignment:
+// Scoping built-in `Container Apps Jobs Operator` (b9a307c4-5aa3-4b52-ba60-2b17c136cd7b) strictly to
+// `scope: workerJob` lets `api` call `Microsoft.App/jobs/start/action` ONLY on `workerJob` (never on
+// `migrationJob` or any other resource) while deploying cleanly at `resourceGroup` targetScope without
+// needing subscription-scoped custom role write permissions.
+resource apiStartWorkerJobAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  name: guid(workerJob.id, api.id, containerAppsJobsOperatorRoleId)
+  scope: workerJob
   properties: {
-    principalId: principalId
+    principalId: api.identity.principalId
     principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRole)
-  }
-}]
-
-resource blobAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in applicationPrincipals: {
-  name: guid(storage.id, principalId, blobContributorRole)
-  scope: storage
-  properties: {
-    principalId: principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobContributorRole)
-  }
-}]
-
-resource keyVaultAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in applicationPrincipals: {
-  name: guid(keyVault.id, principalId, keyVaultSecretsUserRole)
-  scope: keyVault
-  properties: {
-    principalId: principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRole)
-  }
-}]
-
-resource adminKeyVaultAssignment 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  name: guid(adminKeyVault.id, migrationJob.identity.principalId, keyVaultSecretsUserRole)
-  scope: adminKeyVault
-  properties: {
-    principalId: migrationJob.identity.principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', keyVaultSecretsUserRole)
+    roleDefinitionId: subscriptionResourceId(
+      'Microsoft.Authorization/roleDefinitions',
+      containerAppsJobsOperatorRoleId
+    )
   }
 }
 
-resource openAiAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in applicationPrincipals: {
-  name: guid(openAi.id, principalId, cognitiveOpenAiUserRole)
-  scope: openAi
+// 8. Optional $1.00 Monthly Budget with $0.01 (1%) Zero-Spend Early Warning
+resource zeroSpendBudget 'Microsoft.Consumption/budgets@2023-11-01' = if (!empty(budgetAlertEmail)) {
+  name: '${environmentName}-zero-spend-budget'
   properties: {
-    principalId: principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cognitiveOpenAiUserRole)
+    category: 'Cost'
+    amount: 1
+    timeGrain: 'Monthly'
+    timePeriod: {
+      startDate: budgetStartDate
+      endDate: '2036-01-01T00:00:00Z'
+    }
+    notifications: {
+      Actual_1_Percent_ZeroSpendEarlyWarning: {
+        enabled: true
+        operator: 'GreaterThanOrEqualTo'
+        threshold: 1
+        thresholdType: 'Actual'
+        contactEmails: [
+          budgetAlertEmail
+        ]
+      }
+      Actual_50_Percent_Warning: {
+        enabled: true
+        operator: 'GreaterThanOrEqualTo'
+        threshold: 50
+        thresholdType: 'Actual'
+        contactEmails: [
+          budgetAlertEmail
+        ]
+      }
+      Actual_100_Percent_CapAlert: {
+        enabled: true
+        operator: 'GreaterThanOrEqualTo'
+        threshold: 100
+        thresholdType: 'Actual'
+        contactEmails: [
+          budgetAlertEmail
+        ]
+      }
+    }
   }
-}]
+}
 
-resource searchDataAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in applicationPrincipals: {
-  name: guid(search.id, principalId, searchDataContributorRole)
-  scope: search
-  properties: {
-    principalId: principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', searchDataContributorRole)
-  }
-}]
-
-resource searchServiceAssignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for principalId in applicationPrincipals: {
-  name: guid(search.id, principalId, searchServiceContributorRole)
-  scope: search
-  properties: {
-    principalId: principalId
-    principalType: 'ServicePrincipal'
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', searchServiceContributorRole)
-  }
-}]
-
-output acrName string = registry.name
+output apiUrl string = 'https://${api.properties.configuration.ingress.fqdn}'
 output apiName string = api.name
-output workerName string = worker.name
+output workerJobName string = workerJob.name
 output migrationJobName string = migrationJob.name
-output keyVaultName string = keyVault.name
-output adminKeyVaultName string = adminKeyVault.name
-output postgresServerName string = postgres.name
-output searchServiceName string = search.name
-output openAiResourceName string = openAi.name

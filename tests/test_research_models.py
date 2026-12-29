@@ -4,6 +4,18 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
+from app.research.api_models import (
+    BYOKKeyInfoResponse,
+    BYOKKeySaveRequest,
+    BYOKSettingsUpdateRequest,
+    ChatMessageRequest,
+    ChatMessageResponse,
+    ChatThreadCreateRequest,
+    ChatThreadResponse,
+    DiscoverRequest,
+    DraftSectionUpdate,
+    DraftUpdateRequest,
+)
 from app.research.models import (
     ClaimSupportStatus,
     EvidenceLocator,
@@ -12,6 +24,7 @@ from app.research.models import (
     PaperSection,
     ResearchClaim,
     ResearchPaperDraft,
+    ResearchRun,
     ResearchRunRequest,
     ResearchSource,
     ResearchSourceKind,
@@ -47,8 +60,13 @@ def test_workspace_source_and_member_keep_owner_and_provenance():
 
     assert source.doi == "10.1234/example.paper"
     assert source.retrieved_at.tzinfo is not None
+    assert source.ingestion_status == "completed"
+    assert source.chunk_count == 0
+    assert source.storage_key is None
+    assert source.error_detail is None
     assert member.workspace_id == workspace.workspace_id
     assert workspace.owner_sub == "verified-sub"
+    assert workspace.is_default_library is False
 
 
 def test_source_rejects_non_http_url_and_malformed_doi():
@@ -115,7 +133,8 @@ def test_source_cannot_be_attached_to_a_different_workspace():
         validate_workspace_scope(workspace_id, [source_id], {source_id: uuid4()})
 
 
-def test_paper_draft_defaults_to_review_and_preserves_output_format():
+def test_paper_draft_defaults_to_review_and_supports_bibtex_and_versioning():
+    assert PaperOutputFormat.BIBTEX == "bibtex"
     draft = ResearchPaperDraft(
         workspace_id=uuid4(),
         run_id=uuid4(),
@@ -131,6 +150,8 @@ def test_paper_draft_defaults_to_review_and_preserves_output_format():
 
     assert draft.review_status.value == "needs_review"
     assert draft.output_format == PaperOutputFormat.LATEX
+    assert draft.version == 1
+    assert draft.updated_at.tzinfo is not None
     assert draft.sections[0].needs_researcher_input
 
 
@@ -149,7 +170,7 @@ def test_paper_sections_cannot_reference_claims_outside_the_draft():
         )
 
 
-def test_research_run_request_enforces_bounded_parameters():
+def test_research_run_request_and_run_reflection_fields():
     request = ResearchRunRequest(
         workspace_id=uuid4(),
         question="What does current evidence show?",
@@ -163,10 +184,18 @@ def test_research_run_request_enforces_bounded_parameters():
             max_sources=1000,
         )
 
+    run = ResearchRun(
+        workspace_id=uuid4(),
+        owner_sub="verified-sub",
+        question="How effective is hybrid retrieval?",
+        sub_questions=["What is BM25 recall?", "What is dense RRF precision?"],
+        reflection_rounds=2,
+    )
+    assert len(run.sub_questions) == 2
+    assert run.reflection_rounds == 2
+
 
 def test_run_timestamps_require_timezone_and_monotonic_order():
-    from app.research.models import ResearchRun
-
     now = datetime.now(UTC)
     with pytest.raises(ValidationError, match="cannot precede"):
         ResearchRun(
@@ -176,3 +205,71 @@ def test_run_timestamps_require_timezone_and_monotonic_order():
             created_at=now,
             updated_at=now.replace(year=now.year - 1),
         )
+
+
+def test_api_models_support_six_providers_draft_updates_chat_and_byok():
+    discover = DiscoverRequest(
+        query="graph rag",
+        providers=[
+            "openalex",
+            "crossref",
+            "arxiv",
+            "semantic_scholar",
+            "pubmed",
+            "searxng",
+        ],
+    )
+    assert len(discover.providers) == 6
+
+    claim_id = uuid4()
+    draft_update = DraftUpdateRequest(
+        title="Edited synthesis title",
+        sections=[
+            DraftSectionUpdate(
+                heading="Updated Findings",
+                content="Refined analysis [1].",
+                claim_ids=[claim_id],
+            )
+        ],
+    )
+    assert draft_update.sections is not None
+    assert draft_update.sections[0].claim_ids == [claim_id]
+
+    now = datetime.now(UTC)
+    thread_req = ChatThreadCreateRequest(title="Paper Q&A")
+    assert thread_req.title == "Paper Q&A"
+    thread_resp = ChatThreadResponse(
+        thread_id=uuid4(),
+        workspace_id=uuid4(),
+        title="Paper Q&A",
+        created_at=now,
+    )
+    assert thread_resp.message_count == 0
+
+    msg_req = ChatMessageRequest(content="Summarize Table 2.")
+    assert msg_req.top_k == 6
+    msg_resp = ChatMessageResponse(
+        message_id=uuid4(),
+        thread_id=thread_resp.thread_id,
+        role="assistant",
+        content="Table 2 reports a 14% improvement [1].",
+        created_at=now,
+    )
+    assert msg_resp.role == "assistant"
+
+    byok_save = BYOKKeySaveRequest(
+        provider="groq",
+        api_key="gsk_1234567890abcdef",
+        label="Personal Groq",
+    )
+    assert byok_save.provider == "groq"
+    byok_info = BYOKKeyInfoResponse(
+        key_id=uuid4(),
+        provider="groq",
+        masked_key="gsk_••••cdef",
+        label="Personal Groq",
+        created_at=now,
+    )
+    assert byok_info.is_active is True
+    byok_settings = BYOKSettingsUpdateRequest(strict_byok=True, preferred_provider="gemini")
+    assert byok_settings.strict_byok is True

@@ -1,3 +1,4 @@
+import logging
 from collections.abc import Callable
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -8,17 +9,21 @@ from app.research.api_models import (
     ProviderSearchError,
 )
 from app.research.connectors import (
+    OPENALEX_ID_PATTERN,
     ArxivProvider,
     ConnectorError,
     CrossrefProvider,
     OpenAlexProvider,
     ProviderHttpClient,
+    PubMedProvider,
     SearxngProvider,
+    SemanticScholarProvider,
     SourceSearchProvider,
 )
 from app.research.models import EvidenceLocator, EvidenceSpan, ResearchSource, SourceCandidate
 from app.research.store import ResearchRepository
 
+logger = logging.getLogger(__name__)
 ProviderFactory = Callable[[], SourceSearchProvider]
 
 
@@ -36,6 +41,25 @@ class ResearchDiscoveryService:
             timeout_seconds=settings.research_web_search_timeout_seconds,
         )
 
+    def _provider_factories(self) -> dict[str, ProviderFactory]:
+        return {
+            "openalex": lambda: OpenAlexProvider(
+                self.client,
+                contact_email=self.settings.research_contact_email,
+            ),
+            "crossref": lambda: CrossrefProvider(
+                self.client,
+                contact_email=self.settings.research_contact_email,
+            ),
+            "arxiv": lambda: ArxivProvider(self.client),
+            "semantic_scholar": lambda: SemanticScholarProvider(self.client),
+            "pubmed": lambda: PubMedProvider(self.client),
+            "searxng": lambda: SearxngProvider(
+                self.settings.research_web_search_url,
+                self.client,
+            ),
+        }
+
     def discover(
         self,
         workspace_id: UUID,
@@ -46,21 +70,7 @@ class ResearchDiscoveryService:
         if workspace is None:
             raise ValueError("Research workspace not found")
 
-        factories: dict[str, ProviderFactory] = {
-            "openalex": lambda: OpenAlexProvider(
-                self.client,
-                contact_email=self.settings.research_contact_email,
-            ),
-            "crossref": lambda: CrossrefProvider(
-                self.client,
-                contact_email=self.settings.research_contact_email,
-            ),
-            "arxiv": lambda: ArxivProvider(self.client),
-            "searxng": lambda: SearxngProvider(
-                self.settings.research_web_search_url,
-                self.client,
-            ),
-        }
+        factories = self._provider_factories()
         candidates_by_key: dict[str, SourceCandidate] = {}
         errors: list[ProviderSearchError] = []
         for provider_name in request.providers:
@@ -82,6 +92,90 @@ class ResearchDiscoveryService:
             raise DiscoveryUnavailable(errors)
 
         candidates = list(candidates_by_key.values())[: request.max_results]
+        sources = self._persist_candidates(workspace_id, owner_sub, candidates)
+        return sources, candidates, errors
+
+    def snowball_related_sources(
+        self,
+        workspace_id: UUID,
+        owner_sub: str,
+        seed_sources: list[ResearchSource],
+        max_related: int = 5,
+    ) -> list[ResearchSource]:
+        if max_related <= 0 or not seed_sources:
+            return []
+
+        seed_identifiers: list[str] = []
+        seen_seed_identifiers: set[str] = set()
+        existing_keys: set[str] = set()
+        seed_source_ids = {source.source_id for source in seed_sources}
+
+        for source in seed_sources:
+            for key in self._source_keys(source):
+                existing_keys.add(key)
+            if len(seed_identifiers) >= 2:
+                continue
+            identifier = self._openalex_seed_identifier(source)
+            if identifier is None:
+                continue
+            norm_identifier = identifier.casefold()
+            if norm_identifier in seen_seed_identifiers:
+                continue
+            seen_seed_identifiers.add(norm_identifier)
+            seed_identifiers.append(identifier)
+
+        if not seed_identifiers:
+            return []
+
+        provider = OpenAlexProvider(
+            self.client,
+            contact_email=self.settings.research_contact_email,
+        )
+        candidates_by_key: dict[str, SourceCandidate] = {}
+        per_seed_limit = min(100, max(1, max_related))
+
+        for identifier in seed_identifiers:
+            if len(candidates_by_key) >= max_related:
+                break
+            try:
+                related = provider.fetch_related_works(identifier, limit=per_seed_limit)
+            except (ConnectorError, ValueError) as error:
+                logger.info(
+                    "Citation snowballing skipped for seed '%s': %s",
+                    identifier,
+                    error,
+                )
+                continue
+            for candidate in related:
+                key = self._candidate_key(candidate)
+                if key in existing_keys or key in candidates_by_key:
+                    continue
+                candidates_by_key[key] = candidate
+                if len(candidates_by_key) >= max_related:
+                    break
+
+        if not candidates_by_key:
+            return []
+
+        persisted = self._persist_candidates(
+            workspace_id,
+            owner_sub,
+            list(candidates_by_key.values())[:max_related],
+        )
+        deduped: list[ResearchSource] = []
+        seen_ids = set(seed_source_ids)
+        for source in persisted:
+            if source.source_id not in seen_ids:
+                seen_ids.add(source.source_id)
+                deduped.append(source)
+        return deduped
+
+    def _persist_candidates(
+        self,
+        workspace_id: UUID,
+        owner_sub: str,
+        candidates: list[SourceCandidate],
+    ) -> list[ResearchSource]:
         sources: list[ResearchSource] = []
         for candidate in candidates:
             source = self.repository.add_source(
@@ -93,9 +187,32 @@ class ResearchDiscoveryService:
                 self.repository.add_evidence(
                     workspace_id,
                     owner_sub,
-                    self._abstract_spans(candidate.abstract, source.source_id, candidate.provider),
+                    self._abstract_spans(
+                        candidate.abstract,
+                        source.source_id,
+                        candidate.provider,
+                    ),
                 )
-        return sources, candidates, errors
+        return sources
+
+    @staticmethod
+    def _openalex_seed_identifier(source: ResearchSource) -> str | None:
+        if source.external_id:
+            match = OPENALEX_ID_PATTERN.match(source.external_id.strip())
+            if match:
+                return match.group(1).upper()
+        if source.doi:
+            return source.doi
+        return None
+
+    @classmethod
+    def _source_keys(cls, source: ResearchSource) -> list[str]:
+        keys: list[str] = []
+        if source.doi:
+            keys.append(f"doi:{source.doi.casefold()}")
+        if source.canonical_url:
+            keys.append(cls._normalize_url_key(str(source.canonical_url)))
+        return keys
 
     @staticmethod
     def _abstract_spans(
@@ -130,11 +247,15 @@ class ResearchDiscoveryService:
                 start += 1
         return spans
 
-    @staticmethod
-    def _candidate_key(candidate: SourceCandidate) -> str:
+    @classmethod
+    def _candidate_key(cls, candidate: SourceCandidate) -> str:
         if candidate.doi:
             return f"doi:{candidate.doi.casefold()}"
-        parsed = urlsplit(str(candidate.canonical_url))
+        return cls._normalize_url_key(str(candidate.canonical_url))
+
+    @staticmethod
+    def _normalize_url_key(raw_url: str) -> str:
+        parsed = urlsplit(raw_url)
         normalized_url = urlunsplit(
             (
                 parsed.scheme.casefold(),

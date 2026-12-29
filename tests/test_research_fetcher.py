@@ -1,9 +1,17 @@
+import gzip
+import socket
+import threading
+import zlib
 from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
 
-from app.research.fetcher import ResearchFetchError, SafePageFetcher
+from app.research.fetcher import (
+    ResearchFetchError,
+    SafePageFetcher,
+    _BoundedStreamDecompressor,
+)
 
 PUBLIC_IP = "93.184.216.34"
 
@@ -183,6 +191,173 @@ def test_fetcher_returns_final_url_and_content_hash():
     assert page.url == "https://cdn.example/article"
     assert page.decode() == "Evidence"
     assert page.content_sha256 == sha256(b"Evidence").hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("encoding", "compress_fn"),
+    [
+        ("gzip", gzip.compress),
+        ("x-gzip", gzip.compress),
+        ("deflate", zlib.compress),
+        ("deflate", lambda raw: zlib.compress(raw)[2:-4]),
+    ],
+)
+def test_fetcher_decompresses_gzip_and_deflate_and_hashes_decoded_bytes(
+    encoding: str,
+    compress_fn,
+):
+    decoded = b"<html><body><h1>Scholarly Evidence</h1><p>Open-access findings.</p></body></html>"
+    compressed = compress_fn(decoded)
+    fetcher = SafePageFetcher(
+        respect_robots=False,
+        resolver=lambda host, timeout: [PUBLIC_IP],
+        request=lambda *args: SimpleNamespace(
+            status=200,
+            headers={
+                "content-type": "text/html; charset=utf-8",
+                "content-encoding": encoding,
+            },
+            content=compressed,
+        ),
+        host_delay_seconds=0,
+    )
+
+    page = fetcher.fetch("https://public.example/compressed")
+
+    assert page.content == decoded
+    assert page.content_sha256 == sha256(decoded).hexdigest()
+    assert "Scholarly Evidence" in page.decode()
+
+
+@pytest.mark.parametrize(
+    ("encoding", "compress_fn"),
+    [
+        ("gzip", gzip.compress),
+        ("deflate", zlib.compress),
+        ("deflate", lambda raw: zlib.compress(raw)[2:-4]),
+    ],
+)
+def test_fetcher_blocks_zip_bomb_when_decompressed_bytes_exceed_limit(
+    encoding: str,
+    compress_fn,
+):
+    uncompressed_bomb = b"A" * 500_000
+    compressed_bomb = compress_fn(uncompressed_bomb)
+    assert len(compressed_bomb) < 2_000
+
+    fetcher = SafePageFetcher(
+        respect_robots=False,
+        resolver=lambda host, timeout: [PUBLIC_IP],
+        request=lambda *args: SimpleNamespace(
+            status=200,
+            headers={
+                "content-type": "text/plain",
+                "content-encoding": encoding,
+            },
+            content=compressed_bomb,
+        ),
+        max_bytes=4096,
+        host_delay_seconds=0,
+    )
+
+    with pytest.raises(ResearchFetchError, match="Page exceeds the response byte limit"):
+        fetcher.fetch("https://public.example/bomb")
+
+
+def test_fetcher_rejects_unknown_or_corrupted_content_encodings():
+    unknown_encoding_fetcher = SafePageFetcher(
+        respect_robots=False,
+        resolver=lambda host, timeout: [PUBLIC_IP],
+        request=lambda *args: SimpleNamespace(
+            status=200,
+            headers={"content-type": "text/plain", "content-encoding": "br"},
+            content=b"compressed",
+        ),
+        host_delay_seconds=0,
+    )
+    with pytest.raises(ResearchFetchError, match="Unsupported page content encoding"):
+        unknown_encoding_fetcher.fetch("https://public.example/brotli")
+
+    corrupted_gzip_fetcher = SafePageFetcher(
+        respect_robots=False,
+        resolver=lambda host, timeout: [PUBLIC_IP],
+        request=lambda *args: SimpleNamespace(
+            status=200,
+            headers={"content-type": "text/plain", "content-encoding": "gzip"},
+            content=b"\x1f\x8b\x08\x00corrupt-stream",
+        ),
+        host_delay_seconds=0,
+    )
+    with pytest.raises(ResearchFetchError, match="invalid or corrupted"):
+        corrupted_gzip_fetcher.fetch("https://public.example/corrupt")
+
+
+def test_bounded_stream_decompressor_handles_single_byte_raw_deflate_and_multi_member_gzip():
+    payload = b"Incremental scholarly stream payload. " * 25
+    raw_deflate = zlib.compress(payload)[2:-4]
+    decompressor = _BoundedStreamDecompressor("deflate", len(payload) + 10)
+    for idx in range(len(raw_deflate)):
+        decompressor.feed(raw_deflate[idx : idx + 1])
+    assert decompressor.finish() == payload
+
+    multi_member = gzip.compress(b"First part. ") + gzip.compress(b"Second part.")
+    gz_decompressor = _BoundedStreamDecompressor("gzip", 100)
+    gz_decompressor.feed(multi_member)
+    assert gz_decompressor.finish() == b"First part. Second part."
+
+
+def test_request_once_sends_accept_encoding_and_streams_gzip_over_socket(monkeypatch):
+    decoded = b"Socket-level gzip scholarly payload."
+    compressed = gzip.compress(decoded)
+    received_request = bytearray()
+    client_sock, server_sock = socket.socketpair()
+
+    def serve_one() -> None:
+        with server_sock:
+            while b"\r\n\r\n" not in received_request:
+                chunk = server_sock.recv(4096)
+                if not chunk:
+                    break
+                received_request.extend(chunk)
+            response_bytes = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: text/plain; charset=utf-8\r\n"
+                b"Content-Encoding: gzip\r\n"
+                + f"Content-Length: {len(compressed)}\r\n\r\n".encode("ascii")
+                + compressed
+            )
+            server_sock.sendall(response_bytes)
+
+    thread = threading.Thread(target=serve_one, daemon=True)
+    thread.start()
+
+    class PairedSocket:
+        def __init__(self, family=socket.AF_INET, sock_type=socket.SOCK_STREAM):
+            self._sock = client_sock
+            self.connected_sockaddr = None
+
+        def connect(self, sockaddr):
+            self.connected_sockaddr = sockaddr
+
+        def __getattr__(self, name):
+            return getattr(self._sock, name)
+
+        def fileno(self):
+            return self._sock.fileno()
+
+    monkeypatch.setattr("app.research.fetcher.socket.socket", PairedSocket)
+    fetcher = SafePageFetcher(
+        respect_robots=False,
+        resolver=lambda host, timeout: [PUBLIC_IP],
+        host_delay_seconds=0,
+    )
+
+    page = fetcher.fetch("http://public.example/paper.txt")
+    thread.join(timeout=2)
+
+    assert b"Accept-Encoding: gzip, deflate, identity\r\n" in bytes(received_request)
+    assert page.content == decoded
+    assert page.content_sha256 == sha256(decoded).hexdigest()
 
 
 def test_fetcher_rejects_response_after_total_time_budget():

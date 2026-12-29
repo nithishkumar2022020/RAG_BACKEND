@@ -1,321 +1,165 @@
-# PDF RAG Backend
+# SYNQRA Scholar
 
-A learning-friendly introduction to this repository: a FastAPI service that ingests PDFs,
-indexes their text, and answers questions with page-level citations.
+**Forever-$0 Production Website & Agentic RAG Research Studio** — upload papers, search five open scholarly databases, converse over grounded page-level evidence with streaming citations, and run bounded multi-agent literature syntheses with review-gated **Markdown / DOCX / LaTeX / BibTeX** export at **$0.00/month** steady and idle cloud cost.
 
-> **Start here if you are new to the project.** Read this overview, run one upload and one
-> question, then use the [project guide](docs/PROJECT_DOCUMENTATION.md) and
-> [interview guide](docs/INTERVIEW_GUIDE.md) to understand the implementation in depth.
+> **Architecture & FinOps Rationale:** Read [`DECISIONS.md`](DECISIONS.md) for the five Architecture Decision Records covering our Forever-$0 hybrid cloud topology, unified `pgvector` + `tsvector` Reciprocal Rank Fusion (RRF), multi-key/multi-provider LLM orchestration, dual-mode `AES-256-GCM` BYOK, permissive PDF stack (`pypdf` + `pypdfium2`), and hard cost caps.
 
-## What this project does
+---
 
-The service uses **Retrieval-Augmented Generation (RAG)**:
-
-1. A client uploads a PDF.
-2. The backend extracts text and keeps its page numbers.
-3. It splits the text into smaller passages called **chunks**.
-4. Gemini turns chunks into numeric **embeddings**.
-5. Milvus stores those vectors with document/page metadata.
-6. For a question, the backend finds relevant chunks using both vector similarity and BM25
-   keyword ranking.
-7. Gemini writes an answer from those excerpts; the API returns document/page citations.
-
-The important distinction is that the language model does **not** search the PDF itself.
-The application retrieves the context first and then sends that context to the model.
-
-## Architecture at a glance
+## Architecture & Forever-$0 Stack
 
 ```text
-Client (for example, Flutter)
-        |
-        | HTTP: multipart PDF / JSON question / optional SSE response
-        v
-Nginx reverse proxy (port 80 locally; production Compose also configures port 443)
-        |
-        v
-FastAPI: app/main.py
-  | upload + background job         | question + streaming question
-  v                                  v
-PDF extraction/chunking             RagService
-  |                                  | query embedding
-  | Gemini embeddings                | Milvus dense search
-  v                                  | BM25 lexical search
-Milvus/Zilliz <----------------------+ rank fusion and context selection
-  ^                                  |
-  | chunk vectors + metadata         | prompt with retrieved excerpts
-  +---------- Gemini embeddings      v
-                                  Gemini answer + citations
-
-Original PDF bytes are stored separately: local volume, Cloudflare R2, or Azure Blob Storage.
-
-The repository also contains an additive research-agent API and a separate database-backed
-worker. It discovers scholarly sources, accepts researcher-provided PDFs, fetches permitted
-open-access/public text, stores located evidence, creates citation-checked drafts, and requires
-researcher approval before export. It does not replace the PDF Q&A flow above.
+Browser (Visitor / Authenticated Researcher)
+  |-- "/"             Landing & live orchestrator telemetry
+  |-- "/demo"         Zero-token interactive showcase + 4-format export
+  |-- "/architecture" Interactive topology & security breakdown
+  +-- "/app/*"        Authenticated Research Studio (Library, Chat, Runs, BYOK)
+         |
+         |  HTTPS + PKCE Bearer JWT (Microsoft Entra ID) + optional X-SYNQRA-BYOK
+         v
+Cloudflare Pages ("synqra-scholar" — Unlimited static requests & global CDN, $0/mo)
+         |
+         v
+Azure Container Apps ("synqra-api" — southeastasia, Consumption, 0.5 vCPU / 1.0Gi, minReplicas: 0..2)
+  |-- Hybrid Retrieval: Neon Serverless PostgreSQL 16 (ap-southeast-1 Singapore)
+  |     +-- Dense HNSW vector(768) [pgvector] + Lexical GIN [tsvector] -> RRF (k = 60)
+  |-- Object Storage: Cloudflare R2 ("synqra-documents" — 10 GB, $0 egress, presigned URLs)
+  |-- Permissive PDF Engine: pypdf (BSD-3-Clause) + pypdfium2 (Apache-2.0 / BSD-3-Clause)
+  |-- Dual-Mode BYOK: Ephemeral Browser Header (X-SYNQRA-BYOK) | HKDF + AES-256-GCM Vault
+  |-- Multi-Key $0 LLM Orchestrator (85% headroom rotation + Retry-After cooldowns):
+  |     +-- Google Gemini | Groq | Cerebras | OpenRouter (:free) | Custom OpenAI-compatible
+  +-- Managed Identity Trigger (Container Apps Jobs Operator scoped strictly to workerJob)
+         |
+         v
+On-Demand ACA Manual Jobs (0 idle replicas -> $0.00/mo idle burn)
+  |-- "synqra-worker-job"    : python -m app.research.worker --drain-and-exit
+  +-- "synqra-migration-job" : alembic upgrade head
 ```
 
-### Main code areas
+| Layer | Production Service | Always-Free Tier | Monthly Cost | Paid Trap Eliminated |
+| :--- | :--- | :--- | :--- | :--- |
+| **Frontend SPA & CDN** | **Cloudflare Pages** (`synqra-scholar`) | Unlimited static bandwidth & builds | **$0.00** | Paid App Service / SWA Standard |
+| **Authentication (OIDC)** | **Microsoft Entra ID** (Auth Code + PKCE) | 50,000 Monthly Active Users | **$0.00** | Paid Auth0 / Cognito tiers |
+| **HTTP API Compute** | **Azure Container Apps** (`minReplicas: 0`, `maxReplicas: 2`) | 180k vCPU-s + 360k GiB-s + 2M reqs/mo | **$0.00** | Always-on VMs / `minReplicas >= 1` |
+| **Async Research Worker** | **ACA Manual Job** (`--drain-and-exit`) | Shares ACA Consumption free grant | **$0.00** | 24/7 polling container (>2.5M vCPU-s/mo) |
+| **Container Registry** | **GitHub Container Registry (`ghcr.io`)** | Free public image hosting & pulls | **$0.00** | Azure Container Registry (~$5+/mo) |
+| **Relational + Vector + FTS** | **Neon Serverless PostgreSQL 16** (`ap-southeast-1`) | 0.5 GB storage + 100 CU-hrs/mo (scale-to-zero) | **$0.00** | Azure AI Search (~$73+/mo) + PG VM + Milvus |
+| **Document Object Store** | **Cloudflare R2** (`synqra-documents`) | 10 GB storage + **$0 egress** | **$0.00** | Azure Blob + egress bandwidth charges |
+| **Secrets & BYOK Encryption** | **Native ACA Encrypted Secrets** + `AES-256-GCM` | Included in ACA | **$0.00** | Azure Key Vault per-operation fees |
+| **Observability & FinOps** | **Log Analytics (`PerGB2018`)** (`dailyQuotaGb: 0.15`) + **$1 Budget (`1%` = $0.01 alert)** | 5 GB/mo ingestion + 30-day retention | **$0.00** | Uncapped telemetry ingestion bills |
 
-| Area | File(s) | Responsibility |
-|---|---|---|
-| HTTP API and job state | [`app/main.py`](app/main.py) | Routes, request validation, upload queue, job polling, HTTP errors |
-| Configuration | [`app/core/config.py`](app/core/config.py) | Environment variables, defaults, and production validation |
-| Cognito and Entra verification | [`app/core/auth.py`](app/core/auth.py) | JWT signature, issuer, tenant, audience, and verified user identity |
-| Ingestion and RAG orchestration | [`app/services/rag.py`](app/services/rag.py) | Embeddings, chunking orchestration, retrieval, generation, streaming |
-| PDF processing | [`app/services/pdf_ingestion.py`](app/services/pdf_ingestion.py) | PDF validation, page text extraction, fixed and semantic chunking |
-| Text retrieval | [`app/services/retrieval.py`](app/services/retrieval.py) | BM25, reciprocal-rank fusion, and final result selection |
-| Vector storage | [`app/stores/milvus.py`](app/stores/milvus.py) | Milvus collection setup, insert, vector search, metadata filters |
-| Original-file storage | [`app/stores/document_storage.py`](app/stores/document_storage.py) | Local disk, R2, and Azure Blob adapters |
-| Research API, worker, and pipeline | [`app/research/`](app/research/) | Owner-scoped workspaces, scholarly discovery, safe acquisition, lexical+dense retrieval, leased runs, cited synthesis, review, and export |
-| Proxy | [`nginx/`](nginx/) | HTTP routing, upload limit, SSE behavior; production TLS config |
-| Evaluation | [`app/evaluation/`](app/evaluation/) and [`evaluation/`](evaluation/) | Offline/live RAG and offline research-retrieval measurements |
+---
 
-This repository is the **backend**. The Flutter directory under `app/development/` is a
-generated starter/template, not the separate SYNQRA frontend implementation.
+## Quick Start
 
-## Run it locally
+### Option A: Local Python + Vite Dev Servers (Fastest Loop)
 
-### Requirements
+**Prerequisites:** Python `3.11+` (`3.12` recommended), Node.js `22+`, and at least one free Gemini API key from Google AI Studio (optional if exploring `/demo` or supplying BYOK in the UI).
 
-- Python 3.11 or newer (the CI workflow uses Python 3.12)
-- Docker Engine/Desktop with the Docker Compose plugin, or a local Python environment
-- A Gemini API key for real embedding and answer generation
-- Either a reachable Milvus/Zilliz collection or the optional local Milvus Compose profile
+```bash
+# 1. Install backend & dev tools
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e ".[dev,docs]"
 
-### Option A: API + local Milvus
-
-```sh
+# 2. Configure local environment (defaults to local_dev auth + SQLite + local disk)
 cp .env.example .env
+# Edit .env and set GEMINI_API_KEYS=your-free-gemini-key (optional Groq/Cerebras/OpenRouter keys)
+
+# 3. Apply database migrations & launch FastAPI on http://localhost:8000
+alembic upgrade head
+uvicorn app.main:app --reload --port 8000
 ```
 
-Edit `.env`:
+In a second terminal, launch the React + Vite + Tailwind v4 Research Studio:
 
-```dotenv
-APP_ENV=development
-GEMINI_API_KEY=your-key
-MILVUS_URI=http://milvus:19530
-MILVUS_TOKEN=
+```bash
+cd web
+npm ci
+npm run dev
 ```
 
-Then start the API, Nginx, and local Milvus/etcd/MinIO:
+Open **`http://localhost:5173`** (Swagger OpenAPI docs are available in development at `http://localhost:8000/docs`).
 
-```sh
-docker compose --profile local-milvus --profile research up --build -d
-docker compose ps
-curl http://localhost/health
+### Option B: Full Local Stack with Docker Compose (`pgvector:pg16` + Worker + Nginx)
+
+```bash
+cp .env.example .env
+# Populate GEMINI_API_KEYS in .env
+
+docker compose --profile research up --build -d
+curl --fail http://localhost/health
 ```
 
-The API is behind Nginx at `http://localhost`. The FastAPI container's port 8000 is not
-published to the host. Milvus is available inside the Compose network as `milvus:19530`.
-The local Milvus profile publishes ports for development; do not expose those database ports
-publicly in a production deployment.
+Docker Compose starts `pgvector/pgvector:pg16`, runs `alembic upgrade head` via the one-shot `migration` container, starts `api` (`http://localhost:8000`) and `nginx` (`http://localhost`), and runs `research-worker` to process async synthesis jobs.
 
-Compose runs versioned Alembic migrations before starting the API. Local research persistence
-uses SQLite by default at `data/research.db`, shared between the API and the optional single
-research worker under `/app/data`. Production requires a remote PostgreSQL
-`RESEARCH_DATABASE_URL`; SQLite is not suitable for multi-worker scale-out. The separate
-research worker is enabled with the `research` Compose profile, while the original PDF Q&A
-upload queue remains in-process and in-memory.
+---
 
-The worker requires the Gemini key, reachable Milvus, and network access to public scholarly
-providers. Optional web discovery uses a self-hosted SearXNG instance configured with
-`RESEARCH_WEB_SEARCH_URL`. For research API, migration, and worker details, see the
-[Research Agent guide](docs/RESEARCH_AGENT.md).
+## Product & Demo Walkthrough
 
-### Option B: use a hosted Milvus/Zilliz endpoint
+1. **Zero-Token Public Showcase (`/demo`)** — Explore a complete pre-indexed research synthesis on RAG faithfulness immediately in the browser with **zero sign-in and zero LLM token consumption**. Inspect exact source spans, run deterministic showcase Q&A (`POST /api/v1/public/showcase/ask`), inspect live multi-provider slot health (`GET /api/v1/public/orchestrator-health`), and download the showcase review in **Markdown, DOCX, LaTeX, or BibTeX**.
+2. **Ephemeral Browser-Only BYOK (`X-SYNQRA-BYOK`)** — Visitors and researchers can attach personal **Gemini, Groq, Cerebras, or OpenRouter** keys directly in browser memory/`sessionStorage`. Keys are sent per-request over TLS via `X-SYNQRA-BYOK`, redacted from logs/traces, and **never written to disk or PostgreSQL**.
+3. **Authenticated Research Studio (`/app`) & Server BYOK Vault** — Sign in with **Microsoft Entra ID** (Authorization Code + PKCE in production; instant `local_dev` principal locally) to manage isolated workspaces. Optionally save keys in the server vault (`POST /api/v1/research/byok/keys`), encrypted at rest with **HKDF-SHA256 + `AES-256-GCM`** bound to your verified owner `sub` as Additional Authenticated Data (AAD), and live-test keys via `POST /api/v1/research/byok/verify`.
+4. **5-Provider Scholarly Discovery & Permissive PDF Ingestion** — Search **OpenAlex, Crossref, arXiv, Semantic Scholar, and PubMed** (plus optional self-hosted **SearXNG**) concurrently (`POST /api/v1/research/workspaces/{id}/discover`), or upload PDFs (`POST /api/v1/research/workspaces/{id}/sources/pdf`). `pypdf` extracts structure-aware headings/sections while `pypdfium2` + Gemini optionally describe charts, tables, and scanned pages (`analyze_visuals=true`) with zero AGPL dependencies.
+5. **Streaming Multi-Turn Cited Chat** — Create workspace or source-scoped chat threads (`POST /api/v1/research/workspaces/{id}/threads`) and stream grounded answers over SSE (`POST /api/v1/research/threads/{id}/messages/stream`) powered by hybrid `pgvector` + `tsvector`/BM25 Reciprocal Rank Fusion ($k=60$).
+6. **Bounded Multi-Agent Research Run** — Submit an idempotent async run (`POST /api/v1/research/workspaces/{id}/runs` with `Idempotency-Key`). The worker decomposes sub-questions, acquires permitted open-access texts through an SSRF- and `robots.txt`-enforcing fetcher, runs up to `RESEARCH_MAX_REFLECTION_ROUNDS` gap-reflection iterations, validates every claim's `evidence_ids` against retrieved context (`supported`, `partial`, `contradicted`, `unsupported`), and saves the draft as `needs_review`.
+7. **In-Place Editor, Human Review Gate & 4-Format Export** — Refine the generated title and sections in place (`PATCH /api/v1/research/paper-drafts/{id}`), record explicit human approval (`POST /api/v1/research/paper-drafts/{id}/review`), and export publication-ready **Markdown (`.md`), Word (`.docx`), LaTeX (`.tex`), or BibTeX (`.bib`)** (`GET /api/v1/research/paper-drafts/{id}/export`).
 
-Set `MILVUS_URI` to the provider's HTTPS endpoint and `MILVUS_TOKEN` to its token in `.env`.
-Then start the regular stack:
+---
 
-```sh
-docker compose up --build -d
+## Testing, Linting & Offline Evaluation
+
+All CI checks run deterministically offline without cloud credentials:
+
+```bash
+# Backend lint, migration drift check, unit/integration suite
+.venv/bin/ruff check app tests
+RESEARCH_DATABASE_URL="sqlite:////tmp/synqra_check.db" .venv/bin/alembic upgrade head
+RESEARCH_DATABASE_URL="sqlite:////tmp/synqra_check.db" .venv/bin/alembic check
+.venv/bin/pytest
+
+# Offline RAG & research retrieval benchmarks
+.venv/bin/python -m app.evaluation --mode offline --output eval-results/ci.json --compare evaluation/baseline.json
+.venv/bin/python -m app.evaluation.research_runner --dataset evaluation/research_golden_dataset.json --output eval-results/research-ci.json
+
+# Frontend TypeScript check & production bundle
+cd web && npm ci && npm run build && cd ..
+
+# Strict MkDocs documentation build (zero broken links or warnings)
+.venv/bin/mkdocs build --strict
 ```
 
-Do not use `localhost` as the Milvus host from inside the API container: container-local
-`localhost` means the API container itself.
+---
 
-### Upload and ask a question
+## Deployment & Operations
 
-Upload returns quickly with a job ID because PDF extraction and indexing happen in a worker:
+- **Idempotent Cloud Bootstrap (`infra/setup.sh`):** Validates inputs, reconciles Microsoft Entra ID API + SPA PKCE registrations, verifies Neon `pgvector`, ensures the Cloudflare R2 bucket and Pages project exist, previews `infra/azure/main.bicep` with `what-if`, deploys scale-to-zero Azure Container Apps + capped Log Analytics + optional $0.01 budget alert, and runs the Alembic migration job:
+  ```bash
+  ./infra/setup.sh --dry-run
+  ./infra/setup.sh
+  ```
+- **GitHub Actions CI/CD:**
+  - [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs Ruff, Alembic drift checks, Pytest, offline RAG + research evaluations, Vite production build, and `mkdocs build --strict`, then publishes multi-role container images to free **GHCR** (`ghcr.io/<owner>/<repo>`) on `main`.
+  - [`.github/workflows/deploy-azure.yml`](.github/workflows/deploy-azure.yml) uses secretless **GitHub OIDC** (`azure/login@v2`) to compile `main.bicep`, run `synqra-migration-job` to completion, roll out `synqra-worker-job` and `synqra-api` (`--min-replicas 0 --max-replicas 2`), verify `/health` and `/api/v1/public/orchestrator-health`, and deploy `web/dist` to **Cloudflare Pages** via Wrangler.
+- **Safe Teardown (`infra/teardown.sh`):** Deletes the Azure Resource Group asynchronously (`--dry-run` supported) while printing explicit, non-destructive commands for Cloudflare Pages/R2, Neon, and Entra ID so user corpora are never wiped accidentally:
+  ```bash
+  ./infra/teardown.sh --dry-run
+  ./infra/teardown.sh --yes
+  ```
 
-```sh
-curl -sS -F 'file=@./example.pdf' http://localhost/documents
-```
+---
 
-Copy the returned `job_id` and poll it until `completed` or `failed`:
+## Documentation Map
 
-```sh
-curl -sS http://localhost/documents/JOB_ID
-```
+- [`DECISIONS.md`](DECISIONS.md) — Architecture Decision Records (Forever-$0 cloud, `pgvector`+`tsvector` RRF, Multi-Key Orchestrator + BYOK, permissive PDF stack, FinOps caps)
+- [`docs/PROJECT_DOCUMENTATION.md`](docs/PROJECT_DOCUMENTATION.md) — Full backend/frontend architecture, configuration, security, and API contract reference
+- [`docs/RESEARCH_AGENT.md`](docs/RESEARCH_AGENT.md) — Bounded multi-agent research workflow, 5-provider discovery, scale-to-zero worker leases, review gate, and 4-format export
+- [`docs/EVALUATION.md`](docs/EVALUATION.md) — Offline & live RAG/research retrieval benchmarks, golden datasets, and baseline regression gates
+- [`docs/AZURE_MIGRATION.md`](docs/AZURE_MIGRATION.md) — Forever-$0 cloud infrastructure (`main.bicep`), `setup.sh`/`teardown.sh` runbooks, and OIDC CI/CD operations
+- [`docs/INTERVIEW_GUIDE.md`](docs/INTERVIEW_GUIDE.md) — End-to-end system walkthrough, engineering trade-offs, and technical interview Q&A
+- [`docs/LEARNING_ROADMAP.md`](docs/LEARNING_ROADMAP.md) & [`docs/ISSUES_AND_SOLUTIONS.md`](docs/ISSUES_AND_SOLUTIONS.md) — Concept study guide and historical engineering log
 
-To include charts, tables, diagrams, and scanned page content in retrieval, opt in to
-Gemini-based visual analysis during upload:
+## License & Dependency Hygiene
 
-```sh
-curl -sS -F 'file=@./research-paper.pdf' -F 'analyze_visuals=true' \
-  http://localhost/documents
-```
-
-Visual analysis renders each PDF page and makes one Gemini generation request per page, so it
-adds latency and API cost. It is limited to 30 pages per upload by default; configure
-`MAX_VISUAL_ANALYSIS_PAGES` and `VISUAL_ANALYSIS_MAX_IMAGE_DIMENSION` in `.env`. Without the
-flag, ingestion remains text-only. This is visual description/OCR-like assistance, not a
-dedicated OCR engine.
-
-Ask a question, optionally constrained to that upload's `document_id`:
-
-```sh
-curl -sS -H 'Content-Type: application/json' \
-  -d '{"question":"What is the main conclusion?","document_id":"DOCUMENT_ID"}' \
-  http://localhost/questions
-```
-
-For production, authenticated requests must include a bearer **access token** issued by the
-configured identity provider (Entra ID for the Azure target):
-
-```sh
-curl -H "Authorization: Bearer ACCESS_TOKEN" ...
-```
-
-Do not send real tokens through the HTTP-only local endpoint. Production uses HTTPS.
-
-### Stop and inspect
-
-```sh
-docker compose logs -f api nginx
-docker compose down
-```
-
-`docker compose down` keeps named volumes unless `--volumes` is requested. Do not remove
-volumes if they contain data you need.
-
-## API summary
-
-| Endpoint | Purpose | Typical result |
-|---|---|---|
-| `GET /health` | Container/process health check | `200 {"status":"ok"}` |
-| `POST /documents` | Submit a PDF multipart upload | `202` with `job_id` and `document_id` |
-| `GET /documents/{job_id}` | Poll ingestion status | `queued`, `processing`, `completed`, or `failed` |
-| `POST /questions` | Ask and receive one JSON answer | Answer and page citations |
-| `POST /questions/stream` | Ask and stream Server-Sent Events | Answer chunks, then citations |
-| `POST /api/v1/research/workspaces` | Create an owner-scoped research workspace | Workspace ID |
-| `POST /api/v1/research/workspaces/{id}/discover` | Search scholarly/web providers | Sources, abstracts, and provider errors |
-| `POST /api/v1/research/workspaces/{id}/sources/pdf` | Add a researcher-provided PDF | Source metadata and page-addressable evidence |
-| `POST /api/v1/research/workspaces/{id}/runs` | Queue a bounded research run | Run ID; use `Idempotency-Key` for safe retries |
-| `GET /api/v1/research/runs/{id}/events` | Poll durable run progress | Ordered lifecycle events |
-| `GET /api/v1/research/paper-drafts/{id}` | Read the generated literature-review draft | Claims with evidence IDs |
-| `POST /api/v1/research/paper-drafts/{id}/review` | Approve or reject a draft | Updated review status |
-| `GET /api/v1/research/paper-drafts/{id}/export` | Export an approved draft | Markdown, DOCX, or LaTeX |
-
-The question body accepts `question` plus optional `document_id` or `document_ids`. A document
-ID narrows the search; it is **not** an authorization token. When authentication is enabled,
-the backend filters by the verified identity provider's subject.
-
-The research workflow also has a deterministic, network-free lexical retrieval benchmark using
-fictional evidence. Run it with `python -m app.evaluation.research_runner`; its current scope
-and limitations are documented in the [Research Agent guide](docs/RESEARCH_AGENT.md).
-
-## Important design decisions—and limitations
-
-- **Hybrid retrieval:** vector search handles semantic paraphrases; BM25 helps exact names,
-  dates, and terms. The current final ranking implementation uses BM25 score first and the
-  RRF order as a tie-breaker, so it is worth understanding that detail rather than claiming
-  RRF is the sole final ranking score.
-- **Chunking:** semantic chunking can improve topic boundaries but adds sentence-level
-  embedding requests. Fixed-size chunking is cheaper and can be selected per upload.
-- **PDF support:** native text extraction is used by default. Opt-in Gemini visual analysis
-  can describe figures and read some scanned page text, but it is not a dedicated OCR engine.
-- **PDF ingestion jobs:** one in-process worker and one queued upload are supported. PDF job
-  state is held in memory and is lost on restart. Research runs use separate SQL-backed jobs,
-  leases, and a worker process.
-- **Research acquisition:** OpenAlex, Crossref, and arXiv provide scholarly metadata; a
-  configured SearXNG instance is optional. Scholarly full text is fetched only from an
-  open-access URL, and public-page fetching enforces robots policy and SSRF controls.
-- **Research review:** the worker validates citations against retrieved evidence IDs and saves
-  drafts as `needs_review`; only an explicit researcher approval enables export. Model output
-  still requires human review before publication.
-- **Storage:** PDF originals and vectors live in different systems. Azure Blob (or the
-  transition R2 backend) stores originals; Azure AI Search (or transition Milvus) stores chunk
-  text, metadata, and vectors. There are no download/delete endpoints.
-- **Large documents:** limits bound pages, extracted characters, semantic sentences per page,
-  and chunks. Gemini requests have a finite timeout. Limits are configurable in `.env`.
-- **Security:** Authentication is disabled by default for local development. Production
-  configuration requires Cognito or Entra settings. Entra migration requires a verified
-  Cognito-subject-to-Entra-subject map to preserve ownership; never match users by email alone.
-- **Cloud migration:** Azure adapters, a Bicep template, safe dry-run-first data migration
-  commands, and a manually dispatched deployment workflow are in progress. The existing
-  `main` workflow still deploys to EC2; no Azure provisioning or production data transfer has
-  been performed. See the [Azure migration guide](docs/AZURE_MIGRATION.md).
-- **Evaluation:** the offline fixture set is small and fictional. Its scores are regression
-  signals, not proof of production answer quality.
-
-The [interview guide](docs/INTERVIEW_GUIDE.md) explains the pipeline, code paths, trade-offs,
-common failure cases, and likely technical interview questions with answers. The
-[project guide](docs/PROJECT_DOCUMENTATION.md) is the detailed operational/API reference.
-The [Research Agent guide](docs/RESEARCH_AGENT.md) documents its provider, workspace, worker,
-evidence, approval, and export flow.
-
-## Direction: an evidence-first research helper
-
-The visual-analysis upload supports opt-in figure/chart notes. The additive research workflow
-now exposes workspaces, scholarly discovery, PDF sources, located evidence, bounded runs,
-durable progress/cancellation, citation-checked synthesis, and review-gated Markdown/DOCX/LaTeX
-exports. It is a fixed bounded workflow—not an unrestricted autonomous agent. Research-specific
-quality evaluation and in-place draft editing remain future work.
-
-## Test, lint, evaluate
-
-Install development dependencies:
-
-```sh
-python -m pip install -e '.[dev]'
-```
-
-Then run:
-
-```sh
-pytest
-ruff check app tests
-python -m app.evaluation --mode offline
-```
-
-Offline evaluation makes no Gemini/Milvus calls. Live evaluation is opt-in and uses provider
-quota plus a temporary Milvus collection:
-
-```sh
-python -m app.evaluation --mode live
-```
-
-Read [docs/EVALUATION.md](docs/EVALUATION.md) before live evaluation.
-
-## Documentation and deployment overview
-
-- [Project guide](docs/PROJECT_DOCUMENTATION.md): setup, configuration, API, ingestion,
-  retrieval, authentication, deployment, and testing.
-- [Interview guide](docs/INTERVIEW_GUIDE.md): learn the whole project and prepare to explain it.
-- [Learning roadmap](docs/LEARNING_ROADMAP.md): concepts to study in a suggested order.
-- [Evaluation guide](docs/EVALUATION.md): dataset, metrics, and offline/live modes.
-- [Research Agent guide](docs/RESEARCH_AGENT.md): API, acquisition, worker, evidence, citations,
-  approval, and export.
-- [Azure migration guide](docs/AZURE_MIGRATION.md): target architecture, infrastructure,
-  guarded data migration, Entra ownership mapping, deployment, and cutover checks.
-- [Issues and solutions](docs/ISSUES_AND_SOLUTIONS.md): incidents, fixes, and remaining work.
-
-The MkDocs site can be previewed locally:
-
-```sh
-python -m pip install -e '.[docs]'
-python -m mkdocs serve
-```
-
-CI checks Python code and offline evaluation on pushes and pull requests to `main` and
-`develop`. A push to `main` currently builds a SHA-tagged API image in GHCR and deploys it to
-EC2 using the production Compose configuration. The separate Azure workflow is manual-only:
-it publishes a SHA-tagged image to ACR, runs database migrations, updates Container Apps, and
-checks API health. A push to `develop` deploys to the configured laptop runner and publishes
-the docs site. Azure provisioning, migration, and traffic cutover are not automatic.
-
-## License and dependencies
-
-PyMuPDF is AGPL-3.0 or commercially licensed. Review its terms before distributing a
-closed-source derivative.
+SYNQRA Scholar uses an exclusively permissive PDF & runtime dependency tree (**`pypdf` BSD-3-Clause** and **`pypdfium2` Apache-2.0 / BSD-3-Clause** bindings to BSD-licensed PDFium), eliminating AGPL-3.0 `PyMuPDF` network-copyleft obligations.

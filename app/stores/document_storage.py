@@ -7,6 +7,17 @@ from app.core.config import Settings
 class DocumentStorage(Protocol):
     def save(self, document_id: str, content: bytes) -> str: ...
 
+    def load(self, document_id: str) -> bytes: ...
+
+    def delete(self, document_id: str) -> None: ...
+
+    def presign_download_url(
+        self,
+        document_id: str,
+        filename: str | None = None,
+        expires_seconds: int = 900,
+    ) -> str | None: ...
+
     def close(self) -> None: ...
 
 
@@ -14,11 +25,36 @@ class LocalDocumentStorage:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
 
+    def _safe_path(self, document_id: str) -> Path:
+        safe_id = Path(document_id).name
+        if not safe_id or safe_id in {".", ".."}:
+            raise ValueError("Invalid document identifier")
+        return self.directory / f"{safe_id}.pdf"
+
     def save(self, document_id: str, content: bytes) -> str:
         self.directory.mkdir(parents=True, exist_ok=True)
-        key = f"{document_id}.pdf"
-        (self.directory / key).write_bytes(content)
-        return key
+        path = self._safe_path(document_id)
+        path.write_bytes(content)
+        return path.name
+
+    def load(self, document_id: str) -> bytes:
+        path = self._safe_path(document_id)
+        if not path.is_file():
+            raise FileNotFoundError(f"Stored PDF not found for {document_id}")
+        return path.read_bytes()
+
+    def delete(self, document_id: str) -> None:
+        path = self._safe_path(document_id)
+        path.unlink(missing_ok=True)
+
+    def presign_download_url(
+        self,
+        document_id: str,
+        filename: str | None = None,
+        expires_seconds: int = 900,
+    ) -> str | None:
+        del document_id, filename, expires_seconds
+        return None
 
     def close(self) -> None:
         pass
@@ -50,9 +86,15 @@ class R2DocumentStorage:
             ),
         )
 
+    def _object_key(self, document_id: str) -> str:
+        safe_id = Path(document_id).name
+        if not safe_id or safe_id in {".", ".."}:
+            raise ValueError("Invalid document identifier")
+        filename = f"{safe_id}.pdf"
+        return f"{self.prefix}/{filename}" if self.prefix else filename
+
     def save(self, document_id: str, content: bytes) -> str:
-        filename = f"{document_id}.pdf"
-        key = f"{self.prefix}/{filename}" if self.prefix else filename
+        key = self._object_key(document_id)
         self.client.put_object(
             Bucket=self.bucket,
             Key=key,
@@ -61,70 +103,52 @@ class R2DocumentStorage:
         )
         return key
 
-    def close(self) -> None:
-        self.client.close()
+    def load(self, document_id: str) -> bytes:
+        from botocore.exceptions import ClientError
 
+        key = self._object_key(document_id)
+        try:
+            response = self.client.get_object(Bucket=self.bucket, Key=key)
+            body = response["Body"]
+            try:
+                return body.read()
+            finally:
+                body.close()
+        except ClientError as error:
+            code = error.response.get("Error", {}).get("Code", "")
+            if code in {"NoSuchKey", "404", "NotFound"}:
+                raise FileNotFoundError(f"Stored PDF not found in R2 for {document_id}") from error
+            raise
 
-class AzureBlobDocumentStorage:
-    def __init__(
+    def delete(self, document_id: str) -> None:
+        key = self._object_key(document_id)
+        self.client.delete_object(Bucket=self.bucket, Key=key)
+
+    def presign_download_url(
         self,
-        account_url: str,
-        container: str,
-        connection_string: str = "",
-        use_managed_identity: bool = False,
-        prefix: str = "",
-    ) -> None:
-        from azure.storage.blob import BlobServiceClient
-
-        if connection_string:
-            self.client = BlobServiceClient.from_connection_string(connection_string)
-        elif use_managed_identity:
-            from azure.identity import DefaultAzureCredential
-
-            self.credential = DefaultAzureCredential()
-            self.client = BlobServiceClient(
-                account_url=account_url,
-                credential=self.credential,
-            )
-        else:
-            raise ValueError(
-                "Azure Blob Storage requires a connection string or managed identity"
-            )
-        self.container = self.client.get_container_client(container)
-        self.prefix = prefix.strip("/")
-
-    def save(self, document_id: str, content: bytes) -> str:
-        from azure.storage.blob import ContentSettings
-
-        filename = f"{document_id}.pdf"
-        key = f"{self.prefix}/{filename}" if self.prefix else filename
-        self.container.upload_blob(
-            name=key,
-            data=content,
-            overwrite=True,
-            content_settings=ContentSettings(content_type="application/pdf"),
+        document_id: str,
+        filename: str | None = None,
+        expires_seconds: int = 900,
+    ) -> str | None:
+        key = self._object_key(document_id)
+        params: dict[str, str] = {"Bucket": self.bucket, "Key": key}
+        if filename:
+            safe_name = filename.replace('"', "").replace("\r", "").replace("\n", "")
+            params["ResponseContentDisposition"] = f'inline; filename="{safe_name}"'
+        params["ResponseContentType"] = "application/pdf"
+        return self.client.generate_presigned_url(
+            "get_object",
+            Params=params,
+            ExpiresIn=expires_seconds,
         )
-        return key
 
     def close(self) -> None:
         self.client.close()
-        credential = getattr(self, "credential", None)
-        if credential is not None:
-            credential.close()
 
 
 def create_document_storage(settings: Settings) -> DocumentStorage:
     if settings.document_storage_backend == "local":
         return LocalDocumentStorage(settings.data_dir / "documents")
-
-    if settings.document_storage_backend == "azure_blob":
-        return AzureBlobDocumentStorage(
-            settings.azure_storage_account_url,
-            settings.azure_storage_container,
-            settings.azure_storage_connection_string,
-            settings.azure_storage_use_managed_identity,
-            settings.azure_storage_prefix,
-        )
 
     required = {
         "R2_ACCOUNT_ID": settings.r2_account_id,

@@ -4,6 +4,7 @@ import ipaddress
 import socket
 import ssl
 import time
+import zlib
 from collections.abc import Callable
 from dataclasses import dataclass
 from select import select
@@ -13,6 +14,9 @@ from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 from urllib.robotparser import RobotFileParser
 
 import dns.resolver
+
+SUPPORTED_CONTENT_ENCODINGS = {"", "identity", "gzip", "x-gzip", "deflate"}
+DECOMPRESS_SLICE_BYTES = 16 * 1024
 
 
 class ResearchFetchError(Exception):
@@ -54,6 +58,126 @@ class _Response:
 
 AddressResolver = Callable[[str, float], list[str]]
 RequestFunction = Callable[[str, str, float, int, float], _Response]
+
+
+class _BoundedStreamDecompressor:
+    """Incremental gzip/deflate decompressor with strict output byte ceiling."""
+
+    def __init__(self, encoding: str, byte_limit: int) -> None:
+        self.encoding = encoding
+        self.byte_limit = byte_limit
+        self.total_output_bytes = 0
+        self._chunks: list[bytes] = []
+        self._saw_input = False
+        self._deflate_probe = bytearray()
+        self._deflate_locked = False
+        if encoding in {"gzip", "x-gzip"}:
+            self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        elif encoding == "deflate":
+            self._decompressor = zlib.decompressobj(zlib.MAX_WBITS)
+        else:
+            raise ResearchFetchError(f"Unsupported page content encoding: {encoding}")
+
+    def feed(self, data: bytes) -> None:
+        if not data:
+            return
+        self._saw_input = True
+        if self.encoding == "deflate" and not self._deflate_locked:
+            self._deflate_probe.extend(data)
+            if len(self._deflate_probe) < 2:
+                return
+            probe_bytes = bytes(self._deflate_probe)
+            self._deflate_probe.clear()
+            self._feed_deflate_initial(probe_bytes)
+            self._deflate_locked = True
+            return
+        self._decompress_chunk(data)
+
+    def _feed_deflate_initial(self, data: bytes) -> None:
+        try:
+            self._decompress_chunk(data, allow_zlib_error=True)
+        except zlib.error:
+            # RFC 1951 raw deflate fallback when server omits the RFC 1950 zlib header
+            self._chunks.clear()
+            self.total_output_bytes = 0
+            self._decompressor = zlib.decompressobj(-zlib.MAX_WBITS)
+            try:
+                self._decompress_chunk(data)
+            except zlib.error as error:
+                raise ResearchFetchError(
+                    "Compressed page response is invalid or corrupted"
+                ) from error
+
+    def _decompress_chunk(self, data: bytes, *, allow_zlib_error: bool = False) -> None:
+        pending = data
+        try:
+            while pending:
+                budget = self.byte_limit + 1 - self.total_output_bytes
+                piece = self._decompressor.decompress(pending, max(1, budget))
+                if piece:
+                    self.total_output_bytes += len(piece)
+                    if self.total_output_bytes > self.byte_limit:
+                        raise ResearchFetchError("Page exceeds the response byte limit")
+                    self._chunks.append(piece)
+                if self._decompressor.unconsumed_tail:
+                    pending = self._decompressor.unconsumed_tail
+                elif (
+                    self.encoding in {"gzip", "x-gzip"}
+                    and self._decompressor.eof
+                    and self._decompressor.unused_data
+                ):
+                    pending = self._decompressor.unused_data
+                    self._decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                else:
+                    pending = b""
+        except ResearchFetchError:
+            raise
+        except zlib.error as error:
+            if allow_zlib_error:
+                raise
+            raise ResearchFetchError(
+                "Compressed page response is invalid or corrupted"
+            ) from error
+
+    def finish(self) -> bytes:
+        if not self._saw_input:
+            return b""
+        if self.encoding == "deflate" and not self._deflate_locked and self._deflate_probe:
+            probe_bytes = bytes(self._deflate_probe)
+            self._deflate_probe.clear()
+            self._feed_deflate_initial(probe_bytes)
+            self._deflate_locked = True
+        try:
+            budget = self.byte_limit + 1 - self.total_output_bytes
+            tail = self._decompressor.flush(max(1, budget))
+        except zlib.error as error:
+            raise ResearchFetchError(
+                "Compressed page response is invalid or corrupted"
+            ) from error
+        if tail:
+            self.total_output_bytes += len(tail)
+            if self.total_output_bytes > self.byte_limit:
+                raise ResearchFetchError("Page exceeds the response byte limit")
+            self._chunks.append(tail)
+        if self._decompressor.unconsumed_tail or not self._decompressor.eof:
+            if self.total_output_bytes > self.byte_limit:
+                raise ResearchFetchError("Page exceeds the response byte limit")
+            raise ResearchFetchError("Compressed page response is truncated or incomplete")
+        return b"".join(self._chunks)
+
+
+def _decode_content_bytes(content: bytes, content_encoding: str, byte_limit: int) -> bytes:
+    normalized = content_encoding.strip().casefold()
+    if normalized not in SUPPORTED_CONTENT_ENCODINGS:
+        raise ResearchFetchError(f"Unsupported page content encoding: {normalized}")
+    if normalized in {"", "identity"}:
+        if len(content) > byte_limit:
+            raise ResearchFetchError("Page exceeds the response byte limit")
+        return content
+    decompressor = _BoundedStreamDecompressor(normalized, byte_limit)
+    for offset in range(0, len(content), DECOMPRESS_SLICE_BYTES):
+        decompressor.feed(content[offset : offset + DECOMPRESS_SLICE_BYTES])
+    return decompressor.finish()
 
 
 class SafePageFetcher:
@@ -174,16 +298,19 @@ class SafePageFetcher:
                 media_type = content_type.partition(";")[0].strip().casefold()
                 if media_type not in self.accepted_content_types:
                     raise ResearchFetchError("Page has an unsupported content type")
-                content_encoding = response.headers.get("content-encoding", "identity").casefold()
-                if content_encoding not in {"", "identity"}:
-                    raise ResearchFetchError("Compressed page responses are not accepted")
-                if len(response.content) > byte_limit:
-                    raise ResearchFetchError("Page exceeds the response byte limit")
+                content_encoding = (
+                    response.headers.get("content-encoding", "identity").strip().casefold()
+                )
+                decoded_content = _decode_content_bytes(
+                    response.content,
+                    content_encoding,
+                    byte_limit,
+                )
                 return FetchedPage(
                     url=current_url,
                     content_type=content_type,
-                    content=response.content,
-                    content_sha256=hashlib.sha256(response.content).hexdigest(),
+                    content=decoded_content,
+                    content_sha256=hashlib.sha256(decoded_content).hexdigest(),
                 )
             raise ResearchFetchError("Page exceeded the redirect limit")
         finally:
@@ -285,37 +412,55 @@ class SafePageFetcher:
                 "User-Agent: SYNQRA-ResearchBot/1.0\r\n"
                 "Accept: text/html, application/xhtml+xml, text/plain, text/markdown, "
                 "application/pdf\r\n"
-                "Accept-Encoding: identity\r\n"
+                "Accept-Encoding: gzip, deflate, identity\r\n"
                 "Connection: close\r\n\r\n"
             ).encode("ascii")
             connection.sendall(request_bytes)
             response = http.client.HTTPResponse(connection)
             response.begin()
             headers = {key.casefold(): value.strip() for key, value in response.getheaders()}
+            if response.status in self.redirect_statuses:
+                return _Response(response.status, headers, b"")
+            content_encoding = headers.get("content-encoding", "identity").strip().casefold()
+            if content_encoding not in SUPPORTED_CONTENT_ENCODINGS:
+                raise ResearchFetchError(f"Unsupported page content encoding: {content_encoding}")
+            is_compressed = content_encoding in {"gzip", "x-gzip", "deflate"}
+            wire_limit = max(max_bytes * 2, max_bytes + 65536) if is_compressed else max_bytes
             content_length = headers.get("content-length")
             if content_length is not None:
                 try:
-                    if int(content_length) > max_bytes:
+                    if int(content_length) > wire_limit:
                         raise ResearchFetchError("Page exceeds the response byte limit")
                 except ValueError as error:
                     raise ResearchFetchError("Page returned an invalid content length") from error
-            content_encoding = headers.get("content-encoding", "identity").casefold()
-            if content_encoding not in {"", "identity"}:
-                raise ResearchFetchError("Compressed page responses are not accepted")
+            decompressor = (
+                _BoundedStreamDecompressor(content_encoding, max_bytes)
+                if is_compressed
+                else None
+            )
             chunks: list[bytes] = []
-            total_bytes = 0
-            while total_bytes <= max_bytes:
+            wire_bytes = 0
+            while wire_bytes <= wire_limit:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise ResearchFetchError("Page fetch exceeded its time budget")
                 pending = isinstance(connection, ssl.SSLSocket) and connection.pending() > 0
                 if not pending and not select([connection], [], [], remaining)[0]:
                     raise ResearchFetchError("Page fetch exceeded its time budget")
-                chunk = response.read1(min(64 * 1024, max_bytes + 1 - total_bytes))
+                chunk = response.read1(min(64 * 1024, wire_limit + 1 - wire_bytes))
                 if not chunk:
                     break
-                chunks.append(chunk)
-                total_bytes += len(chunk)
+                wire_bytes += len(chunk)
+                if wire_bytes > wire_limit:
+                    raise ResearchFetchError("Page exceeds the response byte limit")
+                if decompressor is not None:
+                    decompressor.feed(chunk)
+                else:
+                    chunks.append(chunk)
+            if decompressor is not None:
+                content = decompressor.finish()
+                normalized_headers = {**headers, "content-encoding": "identity"}
+                return _Response(response.status, normalized_headers, content)
             content = b"".join(chunks)
             if len(content) > max_bytes:
                 raise ResearchFetchError("Page exceeds the response byte limit")
@@ -397,7 +542,9 @@ def _resolve_public_addresses(host: str, timeout_seconds: float) -> list[str]:
         for record_type in ("A", "AAAA"):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ResearchFetchError("Page hostname could not be resolved within its time budget")
+                raise ResearchFetchError(
+                    "Page hostname could not be resolved within its time budget"
+                )
             try:
                 answer = resolver.resolve(
                     host,
