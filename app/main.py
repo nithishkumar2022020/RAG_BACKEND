@@ -1,35 +1,59 @@
+from __future__ import annotations
+
+import inspect
 import json
 import logging
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from functools import lru_cache
+from hashlib import sha256
 from pathlib import Path
-from threading import BoundedSemaphore, Lock
-from typing import Annotated
+from threading import Lock
+from typing import Annotated, Any
 from uuid import uuid4
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile
-from google.genai.errors import ClientError
+from google.genai.errors import APIError, ClientError
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import StreamingResponse
 
-from app.core.auth import require_authenticated_client
+from app.core.auth import get_request_byok, require_authenticated_client
+from app.core.azure_monitor import configure_azure_monitor
 from app.core.config import Settings, get_settings
+from app.core.crypto import encrypt_secret
+from app.research.dependencies import (
+    get_rag_service,
+    get_research_repository,
+    get_worker_dispatcher,
+    notify_if_configured,
+)
+from app.research.models import (
+    ResearchSource,
+    ResearchSourceKind,
+    SourceAccessLevel,
+)
+from app.research.routes import public_router, research_router
+from app.research.store import ResearchRepository
+from app.services.job_trigger import WorkerJobDispatcher
+from app.services.llm_orchestrator import (
+    BYOKContext,
+    LLMProviderError,
+    LLMQuotaExhaustedError,
+)
 from app.services.pdf_ingestion import validate_pdf_upload
 from app.services.rag import RagService
 from app.stores.document_storage import create_document_storage
-from app.stores.milvus import MilvusStore
 
 logger = logging.getLogger(__name__)
-INGESTION_WORKERS = 1
-MAX_QUEUED_INGESTIONS = 1
-ingestion_executor = ThreadPoolExecutor(
-    max_workers=INGESTION_WORKERS,
-    thread_name_prefix="document-ingestion",
+
+# Bounded fallback executor used strictly when tests override `get_rag_service`
+# with an in-memory FakeRagService test double instead of the durable RagService.
+_override_executor = ThreadPoolExecutor(
+    max_workers=2,
+    thread_name_prefix="override-document-ingestion",
 )
-ingestion_slots = BoundedSemaphore(INGESTION_WORKERS + MAX_QUEUED_INGESTIONS)
-ingestion_jobs: dict[str, dict] = {}
-ingestion_jobs_lock = Lock()
+_override_jobs: dict[str, dict[str, Any]] = {}
+_override_jobs_lock = Lock()
 
 
 class IngestJobResponse(BaseModel):
@@ -58,30 +82,45 @@ class AnswerResponse(BaseModel):
     citations: list[Citation]
 
 
-@lru_cache
-def get_rag_service() -> RagService:
-    settings = get_settings()
-    if not settings.gemini_api_key:
-        raise HTTPException(503, "Set GEMINI_API_KEY before using ingestion or question endpoints")
-    return RagService(settings, MilvusStore(settings))
-
-
 settings = get_settings()
+configure_azure_monitor(settings)
 is_production = settings.app_environment == "production"
+
 app = FastAPI(
-    title="PDF RAG API",
-    version="0.1.0",
+    title="SYNQRA Scholar API",
+    version="1.0.0",
     docs_url=None if is_production else "/docs",
     redoc_url=None if is_production else "/redoc",
     openapi_url=None if is_production else "/openapi.json",
 )
-if settings.cors_allowed_origins:
+app.include_router(public_router)
+app.include_router(research_router)
+
+LOCAL_DEV_CORS_ORIGIN_REGEX = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+ALLOWED_CORS_HEADERS = [
+    "Authorization",
+    "Content-Type",
+    "Accept",
+    "Idempotency-Key",
+    "X-SYNQRA-BYOK",
+    "traceparent",
+    "tracestate",
+]
+EXPOSED_CORS_HEADERS = [
+    "Retry-After",
+    "traceparent",
+    "tracestate",
+]
+
+if settings.cors_allowed_origins or not is_production:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.cors_allowed_origins,
+        allow_origin_regex=None if is_production else LOCAL_DEV_CORS_ORIGIN_REGEX,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Authorization", "Content-Type", "Accept"],
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=ALLOWED_CORS_HEADERS,
+        expose_headers=EXPOSED_CORS_HEADERS,
     )
 
 
@@ -90,78 +129,167 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
-def _update_ingestion_job(job_id: str, **updates: object) -> None:
-    with ingestion_jobs_lock:
-        ingestion_jobs[job_id].update(updates)
+def _is_quota_error(error: Exception) -> bool:
+    if isinstance(error, LLMQuotaExhaustedError):
+        return True
+    if isinstance(error, (LLMProviderError, ClientError, APIError)):
+        return getattr(error, "code", None) == 429
+    return False
 
 
-def _run_document_ingestion(
+def _resolve_legacy_byok(
+    principal: dict[str, Any] | None,
+    settings: Settings,
+    repository: ResearchRepository,
+    request_byok: dict[str, Any],
+    rag: Any,
+) -> BYOKContext | None:
+    if not isinstance(rag, RagService):
+        if request_byok and (request_byok.get("keys") or request_byok.get("strict_byok")):
+            return BYOKContext(
+                keys=dict(request_byok.get("keys") or {}),
+                strict_byok=bool(request_byok.get("strict_byok", False)),
+            )
+        return None
+
+    owner_sub = (
+        str(principal["sub"]).strip()
+        if principal and principal.get("sub")
+        else "local-development"
+    )
+    resolve_fn = getattr(repository, "resolve_byok_context", None)
+    if callable(resolve_fn):
+        return resolve_fn(
+            owner_sub,
+            settings.byok_master_key,
+            header_byok=request_byok,
+        )
+    return None
+
+
+def _call_rag_qa(
+    fn: Any,
+    question: str,
+    *,
+    document_id: str | None,
+    document_ids: list[str] | None,
+    principal: dict[str, Any] | None,
+    byok_ctx: BYOKContext | None,
+) -> Any:
+    kwargs: dict[str, Any] = {
+        "document_id": document_id,
+        "document_ids": document_ids,
+    }
+    sig = inspect.signature(fn)
+    has_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in sig.parameters.values()
+    )
+    if principal is not None and ("owner_id" in sig.parameters or has_var_kw):
+        kwargs["owner_id"] = principal["sub"]
+    if byok_ctx is not None and ("byok" in sig.parameters or has_var_kw):
+        kwargs["byok"] = byok_ctx
+    return fn(question, **kwargs)
+
+
+def _run_override_document_ingestion(
     job_id: str,
     document_id: str,
     filename: str,
     content: bytes,
     settings: Settings,
-    rag: RagService,
+    rag: Any,
     semantic_chunking: bool | None,
+    analyze_visuals: bool,
     owner_id: str | None,
 ) -> None:
-    _update_ingestion_job(job_id, status="processing")
+    with _override_jobs_lock:
+        if job_id in _override_jobs:
+            _override_jobs[job_id]["status"] = "processing"
     try:
-        pages = validate_pdf_upload(filename, content, settings.max_upload_bytes)
+        pages = validate_pdf_upload(
+            filename,
+            content,
+            settings.max_upload_bytes,
+            max_pages=settings.max_pdf_pages,
+            max_extracted_characters=settings.max_extracted_characters,
+        )
+        if analyze_visuals:
+            visual_descriptions = dict(rag.analyze_pdf_visuals(content))
+            pages = [
+                (
+                    page_number,
+                    "\n\n".join(
+                        part
+                        for part in (
+                            text,
+                            f"[Visual analysis]\n{visual_descriptions[page_number]}"
+                            if page_number in visual_descriptions
+                            else "",
+                        )
+                        if part
+                    ),
+                )
+                for page_number, text in pages
+            ]
+            if (
+                sum(len(text) for _, text in pages)
+                > settings.max_extracted_characters
+            ):
+                raise ValueError(
+                    "PDF exceeds the "
+                    f"{settings.max_extracted_characters}-character combined text and "
+                    "visual-analysis limit"
+                )
+
         if not any(text for _, text in pages):
-            raise ValueError("PDF contains no extractable text")
+            raise ValueError("PDF contains no extractable text or visual content")
 
         storage = create_document_storage(settings)
-        storage.save(document_id, content)
-        if owner_id is None:
-            count = rag.ingest(
-                document_id,
-                filename,
-                pages,
-                semantic_chunking=semantic_chunking,
-            )
-        else:
-            count = rag.ingest(
-                document_id,
-                filename,
-                pages,
-                semantic_chunking=semantic_chunking,
-                owner_id=owner_id,
-            )
+        try:
+            storage.save(document_id, content)
+        finally:
+            storage.close()
+
+        ingest_kwargs: dict[str, Any] = {"semantic_chunking": semantic_chunking}
+        sig = inspect.signature(rag.ingest)
+        has_var_kw = any(
+            param.kind == inspect.Parameter.VAR_KEYWORD
+            for param in sig.parameters.values()
+        )
+        if owner_id is not None and ("owner_id" in sig.parameters or has_var_kw):
+            ingest_kwargs["owner_id"] = owner_id
+        chunk_count = rag.ingest(document_id, filename, pages, **ingest_kwargs)
     except ValueError as error:
-        logger.info("Document ingestion job %s rejected: %s", job_id, error)
-        _update_ingestion_job(job_id, status="failed", detail=str(error))
-    except ClientError as error:
-        if error.code == 429:
-            logger.warning("Gemini quota exhausted during document ingestion job %s", job_id)
+        with _override_jobs_lock:
+            _override_jobs[job_id].update(status="failed", detail=str(error))
+    except Exception as error:
+        if _is_quota_error(error):
             detail = (
-                "Gemini embedding quota exhausted; wait for quota reset or review rate limits "
-                "and billing"
+                "Gemini API quota exhausted during ingestion; wait for "
+                "quota reset or review rate limits and billing"
             )
         else:
             logger.exception("Document ingestion job %s failed", job_id)
-            detail = "Document ingestion failed; check Gemini and Milvus connectivity"
-        _update_ingestion_job(job_id, status="failed", detail=detail)
-    except Exception:
-        logger.exception("Document ingestion job %s failed", job_id)
-        _update_ingestion_job(
-            job_id,
-            status="failed",
-            detail="Document ingestion failed; check Gemini and Milvus connectivity",
-        )
+            detail = "Document ingestion failed; check AI provider and database connectivity"
+        with _override_jobs_lock:
+            _override_jobs[job_id].update(status="failed", detail=detail)
     else:
-        _update_ingestion_job(job_id, status="completed", chunks=count)
-    finally:
-        ingestion_slots.release()
+        with _override_jobs_lock:
+            _override_jobs[job_id].update(status="completed", chunks=chunk_count)
 
 
 @app.post("/documents", response_model=IngestJobResponse, status_code=202)
 def upload_document(
     file: Annotated[UploadFile, File()],
     settings: Annotated[Settings, Depends(get_settings)],
-    principal: Annotated[dict | None, Depends(require_authenticated_client)],
-    rag: Annotated[RagService, Depends(get_rag_service)],
+    principal: Annotated[dict[str, Any] | None, Depends(require_authenticated_client)],
+    rag: Annotated[Any, Depends(get_rag_service)],
+    repository: Annotated[ResearchRepository, Depends(get_research_repository)],
+    request_byok: Annotated[dict[str, Any], Depends(get_request_byok)],
+    dispatcher: Annotated[WorkerJobDispatcher, Depends(get_worker_dispatcher)],
     semantic_chunking: Annotated[bool | None, Form()] = None,
+    analyze_visuals: Annotated[bool, Form()] = False,
 ) -> IngestJobResponse:
     filename = Path(file.filename or "").name
     content = file.file.read(settings.max_upload_bytes + 1)
@@ -172,29 +300,24 @@ def upload_document(
             422,
             f"PDF exceeds the {settings.max_upload_bytes}-byte upload limit",
         )
-    if not ingestion_slots.acquire(blocking=False):
-        raise HTTPException(
-            429,
-            "Document ingestion queue is full; wait for a current upload to finish and retry",
-            headers={"Retry-After": "30"},
-        )
 
-    job_id = uuid4().hex
-    document_id = uuid4().hex
-    with ingestion_jobs_lock:
-        ingestion_jobs[job_id] = {
-            "job_id": job_id,
-            "document_id": document_id,
-            "filename": filename,
-            "status": "queued",
-            "chunks": None,
-            "detail": None,
-            "owner_id": principal["sub"] if principal else None,
-        }
-
-    try:
-        ingestion_executor.submit(
-            _run_document_ingestion,
+    # Test-double compatibility path when tests override `get_rag_service`
+    if not isinstance(rag, RagService):
+        job_id = uuid4().hex
+        document_id = uuid4().hex
+        owner_id = principal["sub"] if principal else None
+        with _override_jobs_lock:
+            _override_jobs[job_id] = {
+                "job_id": job_id,
+                "document_id": document_id,
+                "filename": filename,
+                "status": "queued",
+                "chunks": None,
+                "detail": None,
+                "owner_id": owner_id,
+            }
+        _override_executor.submit(
+            _run_override_document_ingestion,
             job_id,
             document_id,
             filename,
@@ -202,110 +325,268 @@ def upload_document(
             settings,
             rag,
             semantic_chunking,
-            principal["sub"] if principal else None,
+            analyze_visuals,
+            owner_id,
         )
-    except RuntimeError as error:
-        ingestion_slots.release()
-        with ingestion_jobs_lock:
-            ingestion_jobs.pop(job_id, None)
-        logger.exception("Could not queue document ingestion job %s", job_id)
-        raise HTTPException(503, "Document ingestion service is unavailable") from error
+        return IngestJobResponse(
+            job_id=job_id,
+            document_id=document_id,
+            filename=filename,
+            status="queued",
+        )
+
+    owner_sub = (
+        str(principal["sub"]).strip()
+        if principal and principal.get("sub")
+        else "local-development"
+    )
+    workspace = repository.get_or_create_default_workspace(owner_sub)
+    requested_source_id = uuid4()
+    source = ResearchSource(
+        source_id=requested_source_id,
+        workspace_id=workspace.workspace_id,
+        kind=ResearchSourceKind.UPLOADED_PDF,
+        title=filename[:1000],
+        access_level=SourceAccessLevel.USER_PROVIDED,
+        content_sha256=sha256(content).hexdigest(),
+        ingestion_status="queued",
+    )
+    stored_source = repository.add_source(source, owner_sub)
+
+    storage = create_document_storage(settings)
+    try:
+        storage_key = storage.save(str(stored_source.source_id), content)
+    finally:
+        storage.close()
+
+    repository.update_source_ingestion(
+        stored_source.source_id,
+        owner_sub,
+        status="queued",
+        storage_key=storage_key,
+    )
+
+    encrypted_byok = (
+        encrypt_secret(
+            json.dumps(request_byok),
+            settings.byok_master_key,
+            aad=owner_sub,
+        )
+        if request_byok and request_byok.get("keys")
+        else None
+    )
+    job_dict = repository.enqueue_pdf_job(
+        owner_sub,
+        workspace.workspace_id,
+        stored_source.source_id,
+        filename,
+        semantic_chunking=semantic_chunking,
+        analyze_visuals=analyze_visuals,
+        encrypted_byok=encrypted_byok,
+    )
+    byok_ctx = _resolve_legacy_byok(
+        principal,
+        settings,
+        repository,
+        request_byok,
+        rag,
+    )
+    notify_if_configured(settings, byok_ctx, dispatcher)
 
     return IngestJobResponse(
-        job_id=job_id,
-        document_id=document_id,
-        filename=filename,
-        status="queued",
+        job_id=str(job_dict["job_id"]),
+        document_id=str(job_dict["document_id"]),
+        filename=str(job_dict["filename"]),
+        status=str(job_dict["status"]),
+        chunks=job_dict.get("chunks"),
+        detail=job_dict.get("detail"),
     )
 
 
 @app.get("/documents/{job_id}", response_model=IngestJobResponse)
 def get_document_ingestion_status(
     job_id: str,
-    principal: Annotated[dict | None, Depends(require_authenticated_client)],
+    principal: Annotated[dict[str, Any] | None, Depends(require_authenticated_client)],
+    repository: Annotated[ResearchRepository, Depends(get_research_repository)],
 ) -> IngestJobResponse:
-    with ingestion_jobs_lock:
-        job = ingestion_jobs.get(job_id)
-        if job is None or (
-            principal is not None and job.get("owner_id") != principal["sub"]
-        ):
-            raise HTTPException(404, "Document ingestion job not found")
-        return IngestJobResponse(**job)
+    with _override_jobs_lock:
+        override_job = _override_jobs.get(job_id)
+        if override_job is not None:
+            if principal is not None and override_job.get("owner_id") != principal["sub"]:
+                raise HTTPException(404, "Document ingestion job not found")
+            return IngestJobResponse(
+                job_id=override_job["job_id"],
+                document_id=override_job["document_id"],
+                filename=override_job["filename"],
+                status=override_job["status"],
+                chunks=override_job["chunks"],
+                detail=override_job["detail"],
+            )
+
+    owner_filter = str(principal["sub"]) if principal is not None else None
+    job = repository.get_pdf_job(job_id, owner_sub=owner_filter)
+    if job is None:
+        raise HTTPException(404, "Document ingestion job not found")
+    return IngestJobResponse(
+        job_id=str(job["job_id"]),
+        document_id=str(job["document_id"]),
+        filename=str(job["filename"]),
+        status=str(job["status"]),
+        chunks=job.get("chunks"),
+        detail=job.get("detail"),
+    )
 
 
 @app.post("/questions", response_model=AnswerResponse)
 def ask_question(
     request: QuestionRequest,
-    principal: Annotated[dict | None, Depends(require_authenticated_client)],
-    rag: Annotated[RagService, Depends(get_rag_service)],
+    principal: Annotated[dict[str, Any] | None, Depends(require_authenticated_client)],
+    rag: Annotated[Any, Depends(get_rag_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    repository: Annotated[ResearchRepository, Depends(get_research_repository)],
+    request_byok: Annotated[dict[str, Any], Depends(get_request_byok)],
 ) -> AnswerResponse:
+    byok_ctx = _resolve_legacy_byok(
+        principal,
+        settings,
+        repository,
+        request_byok,
+        rag,
+    )
     try:
-        owner_options = {"owner_id": principal["sub"]} if principal else {}
-        return AnswerResponse(
-            **rag.answer(
-                request.question,
-                document_id=request.document_id,
-                document_ids=request.document_ids,
-                **owner_options,
-            )
+        result = _call_rag_qa(
+            rag.answer,
+            request.question,
+            document_id=request.document_id,
+            document_ids=request.document_ids,
+            principal=principal,
+            byok_ctx=byok_ctx,
         )
+        return AnswerResponse(
+            answer=result["answer"],
+            citations=result["citations"],
+        )
+    except HTTPException:
+        raise
     except Exception as error:
-        if isinstance(error, ClientError) and error.code == 429:
+        if _is_quota_error(error):
             logger.warning("Gemini quota exhausted during question answering")
+            retry_after = getattr(error, "retry_after_seconds", None)
+            headers = (
+                {"Retry-After": str(max(1, round(retry_after)))}
+                if isinstance(retry_after, (int, float)) and retry_after > 0
+                else None
+            )
             raise HTTPException(
                 429,
-                "Gemini API quota exhausted; wait for quota reset or review rate limits and billing",
+                "AI provider API quota exhausted; wait for quota reset "
+                "or review rate limits and billing",
+                headers=headers,
             ) from error
+        if isinstance(error, LLMProviderError) and error.code in {401, 403}:
+            raise HTTPException(error.code, str(error)) from error
         logger.exception("Question answering failed")
         raise HTTPException(
-            503, "Question answering failed; check Gemini and Milvus connectivity"
+            503,
+            "Question answering failed; check AI provider and database connectivity",
         ) from error
 
 
 @app.post("/questions/stream")
 def ask_question_stream(
     request: QuestionRequest,
-    principal: Annotated[dict | None, Depends(require_authenticated_client)],
-    rag: Annotated[RagService, Depends(get_rag_service)],
+    principal: Annotated[dict[str, Any] | None, Depends(require_authenticated_client)],
+    rag: Annotated[Any, Depends(get_rag_service)],
+    settings: Annotated[Settings, Depends(get_settings)],
+    repository: Annotated[ResearchRepository, Depends(get_research_repository)],
+    request_byok: Annotated[dict[str, Any], Depends(get_request_byok)],
 ) -> StreamingResponse:
+    byok_ctx = _resolve_legacy_byok(
+        principal,
+        settings,
+        repository,
+        request_byok,
+        rag,
+    )
     try:
-        owner_options = {"owner_id": principal["sub"]} if principal else {}
-        answer_events = rag.stream_answer(
+        answer_events = _call_rag_qa(
+            rag.stream_answer,
             request.question,
             document_id=request.document_id,
             document_ids=request.document_ids,
-            **owner_options,
+            principal=principal,
+            byok_ctx=byok_ctx,
         )
+    except HTTPException:
+        raise
     except Exception as error:
-        if isinstance(error, ClientError) and error.code == 429:
+        if _is_quota_error(error):
             logger.warning("Gemini quota exhausted during streaming question answering")
+            retry_after = getattr(error, "retry_after_seconds", None)
+            headers = (
+                {"Retry-After": str(max(1, round(retry_after)))}
+                if isinstance(retry_after, (int, float)) and retry_after > 0
+                else None
+            )
             raise HTTPException(
                 429,
-                "Gemini API quota exhausted; wait for quota reset or review rate limits and billing",
+                "AI provider API quota exhausted; wait for quota reset "
+                "or review rate limits and billing",
+                headers=headers,
             ) from error
+        if isinstance(error, LLMProviderError) and error.code in {401, 403}:
+            raise HTTPException(error.code, str(error)) from error
         logger.exception("Streaming question answering failed before stream started")
         raise HTTPException(
-            503, "Question answering failed; check Gemini and Milvus connectivity"
+            503,
+            "Question answering failed; check AI provider and database connectivity",
         ) from error
 
-    def encode_events():
+    def encode_events() -> Iterator[str]:
         try:
             for event_name, payload in answer_events:
                 yield f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
-        except ClientError as error:
-            if error.code == 429:
-                logger.warning("Gemini quota exhausted during streaming question answering")
-                payload = {"detail": "Gemini API quota exhausted; wait and retry"}
+        except Exception as error:
+            if _is_quota_error(error):
+                logger.warning(
+                    "Gemini quota exhausted during streaming question answering"
+                )
+                err_payload = {
+                    "detail": "AI provider API quota exhausted; wait and retry"
+                }
             else:
                 logger.exception("Streaming question answering failed")
-                payload = {"detail": "Question answering failed"}
-            yield f"event: error\ndata: {json.dumps(payload)}\n\n"
-        except Exception:
-            logger.exception("Streaming question answering failed")
-            yield 'event: error\ndata: {"detail":"Question answering failed"}\n\n'
+                err_payload = {"detail": "Question answering failed"}
+            yield f"event: error\ndata: {json.dumps(err_payload)}\n\n"
 
     return StreamingResponse(
         encode_events(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+_WEB_DIST_DIR = Path(__file__).resolve().parent.parent / "web" / "dist"
+if (_WEB_DIST_DIR / "index.html").is_file():
+    from starlette.responses import FileResponse
+    from starlette.staticfiles import StaticFiles
+
+    if (_WEB_DIST_DIR / "assets").is_dir():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(_WEB_DIST_DIR / "assets")),
+            name="spa-assets",
+        )
+
+    @app.get("/{spa_path:path}", include_in_schema=False)
+    def serve_spa_application(spa_path: str) -> FileResponse:
+        if spa_path.startswith(("api/", "documents", "questions", "health")):
+            raise HTTPException(404, "Not Found")
+        candidate = (_WEB_DIST_DIR / spa_path).resolve()
+        if (
+            spa_path
+            and candidate.is_relative_to(_WEB_DIST_DIR.resolve())
+            and candidate.is_file()
+        ):
+            return FileResponse(candidate)
+        return FileResponse(_WEB_DIST_DIR / "index.html")

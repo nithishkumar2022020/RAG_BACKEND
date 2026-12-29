@@ -1,13 +1,57 @@
 services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-synqra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-synqra_local_dev}
+      POSTGRES_DB: ${POSTGRES_DB:-synqra_scholar}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "pg_isready -U $${POSTGRES_USER:-synqra} -d $${POSTGRES_DB:-synqra_scholar}"
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  migration:
+    image: ghcr.io/nithishkumar2022020/rag_backend:${IMAGE_TAG:-latest}
+    build:
+      context: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /app/data
+      APP_ENV: ${APP_ENV:-development}
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-postgresql+psycopg://synqra:synqra_local_dev@postgres:5432/synqra_scholar}
+    volumes:
+      - app_data:/app/data
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
   api:
     image: ghcr.io/nithishkumar2022020/rag_backend:${IMAGE_TAG:-latest}
     build:
       context: .
     env_file:
-      - .env
+      - path: .env
+        required: false
     environment:
       DATA_DIR: /app/data
-      APP_ENV: ${APP_ENV:?APP_ENV must be set to development or production}
+      APP_ENV: ${APP_ENV:-development}
+      PORT: "8000"
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-postgresql+psycopg://synqra:synqra_local_dev@postgres:5432/synqra_scholar}
+    ports:
+      - "127.0.0.1:${API_PORT:-8000}:8000"
     volumes:
       - app_data:/app/data
     healthcheck:
@@ -20,12 +64,40 @@ services:
       timeout: 5s
       retries: 3
       start_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  research-worker:
+    image: ghcr.io/nithishkumar2022020/rag_backend:${IMAGE_TAG:-latest}
+    build:
+      context: .
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /app/data
+      APP_ENV: ${APP_ENV:-development}
+      RESEARCH_DATABASE_URL: ${RESEARCH_DATABASE_URL:-postgresql+psycopg://synqra:synqra_local_dev@postgres:5432/synqra_scholar}
+    volumes:
+      - app_data:/app/data
+    command: ["python", "-m", "app.research.worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migration:
+        condition: service_completed_successfully
+    profiles:
+      - research
     restart: unless-stopped
 
   nginx:
     image: nginx:stable-alpine
     ports:
-      - "80:80"
+      - "${NGINX_HTTP_PORT:-80}:80"
     volumes:
       - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
@@ -38,44 +110,6 @@ services:
       retries: 3
     restart: unless-stopped
 
-  etcd:
-    image: quay.io/coreos/etcd:v3.5.18
-    command: etcd --advertise-client-urls=http://127.0.0.1:2379 --listen-client-urls=http://0.0.0.0:2379 --data-dir=/etcd
-    profiles:
-      - local-milvus
-    volumes:
-      - etcd_data:/etcd
-
-  minio:
-    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
-    command: minio server /minio_data --console-address :9001
-    profiles:
-      - local-milvus
-    environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
-    volumes:
-      - minio_data:/minio_data
-
-  milvus:
-    image: milvusdb/milvus:v2.5.15
-    command: ["milvus", "run", "standalone"]
-    profiles:
-      - local-milvus
-    environment:
-      ETCD_ENDPOINTS: etcd:2379
-      MINIO_ADDRESS: minio:9000
-    depends_on:
-      - etcd
-      - minio
-    ports:
-      - "19530:19530"
-      - "9091:9091"
-    volumes:
-      - milvus_data:/var/lib/milvus
-
 volumes:
   app_data:
-  etcd_data:
-  minio_data:
-  milvus_data:
+  postgres_data:

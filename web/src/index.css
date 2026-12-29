@@ -1,0 +1,122 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-sans: "Inter", system-ui, -apple-system, sans-serif;
+    --font-serif: "Instrument Serif", Georgia, serif;
+    --font-mono: "JetBrains Mono", ui-monospace, monospace;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #020617;
+    color: #f1f5f9;
+    overflow-x: hidden;
+  }
+
+  .font-display {
+    font-family: var(--font-serif);
+  }
+
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@keyframes synqraScanline {
+  0% {
+    transform: translateY(-100%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 0.85;
+  }
+  88% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateY(520px);
+    opacity: 0;
+  }
+}
+
+@keyframes synqraCrownBreathe {
+  0%,
+  100% {
+    transform: scale(1) translateY(0px);
+    opacity: 0.9;
+  }
+  50% {
+    transform: scale(1.04) translateY(4px);
+    opacity: 1;
+  }
+}
+
+@keyframes synqraAlertPulse {
+  0%,
+  100% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.08),
+      0 0 0 1px rgba(244, 63, 94, 0.45),
+      0 24px 68px -14px rgba(244, 63, 94, 0.34);
+  }
+  50% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.12),
+      0 0 0 1.5px rgba(251, 113, 133, 0.72),
+      0 28px 78px -10px rgba(244, 63, 94, 0.5);
+  }
+}
+
+.synqra-crown-emerald {
+  background:
+    radial-gradient(62% 46% at 50% -6%, rgba(16, 185, 129, 0.24) 0%, rgba(14, 165, 233, 0.11) 46%, transparent 78%),
+    radial-gradient(38% 34% at 82% 12%, rgba(56, 189, 248, 0.14) 0%, transparent 72%);
+  animation: synqraCrownBreathe 9s ease-in-out infinite;
+}
+
+.synqra-crown-crimson {
+  background:
+    radial-gradient(64% 48% at 50% -6%, rgba(244, 63, 94, 0.28) 0%, rgba(245, 158, 11, 0.1) 46%, transparent 78%),
+    radial-gradient(40% 36% at 80% 14%, rgba(225, 29, 72, 0.18) 0%, transparent 72%);
+  animation: synqraCrownBreathe 5.5s ease-in-out infinite;
+}
+
+.synqra-apparatus-emerald {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.09),
+    0 0 0 1px rgba(16, 185, 129, 0.28),
+    0 26px 70px -16px rgba(16, 185, 129, 0.24),
+    0 18px 40px -18px rgba(2, 6, 23, 0.9);
+}
+
+.synqra-apparatus-crimson {
+  animation: synqraAlertPulse 2.8s ease-in-out infinite;
+}
+
+.synqra-scanline {
+  animation: synqraScanline 5.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.synqra-instrument-card {
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 14px 36px -14px rgba(2, 6, 23, 0.85);
+}
+
+/* Custom subtle scrollbars for dense academic evidence panels */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: rgba(15, 23, 42, 0.4);
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(71, 85, 105, 0.6);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(100, 116, 139, 0.9);
+}

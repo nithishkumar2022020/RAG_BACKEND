@@ -1,11 +1,22 @@
-fastapi>=0.115
+alembic<2,>=1.14
+azure-identity<2,>=1.19
+azure-monitor-opentelemetry<2,>=1.6
+azure-search-documents<12,>=11.6
+azure-storage-blob<13,>=12.24
 boto3>=1.35
+dnspython<3,>=2.6
+fastapi>=0.115
 google-genai>=1.0
+PyJWT[crypto]<3,>=2.9
 pydantic-settings>=2.0
+psycopg[binary]<4,>=3.2
 pymilvus<3,>=2.5
+openai<3,>=1.68
 pymupdf>=1.24
 python-multipart>=0.0.9
+python-docx<2,>=1.1
 rank-bm25>=0.2
+sqlalchemy<3,>=2.0
 uvicorn[standard]>=0.30
 
 [dev]
