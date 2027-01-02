@@ -1,9 +1,13 @@
-const UPSTREAM_ORIGIN = "https://synqra-scholar-970686464344.us-central1.run.app";
+const DEFAULT_UPSTREAM_ORIGIN = "https://synqra-scholar-970686464344.us-central1.run.app";
 
 export default {
   async fetch(request, env, ctx) {
+    const upstreamOrigin = (env && env.UPSTREAM_ORIGIN
+      ? String(env.UPSTREAM_ORIGIN)
+      : DEFAULT_UPSTREAM_ORIGIN
+    ).replace(/\/$/, "");
     const incomingUrl = new URL(request.url);
-    const targetUrl = new URL(incomingUrl.pathname + incomingUrl.search, UPSTREAM_ORIGIN);
+    const targetUrl = new URL(incomingUrl.pathname + incomingUrl.search, upstreamOrigin);
 
     const isStaticAsset =
       incomingUrl.pathname.startsWith("/assets/") &&
@@ -29,8 +33,8 @@ export default {
 
     const respHeaders = new Headers(upstreamResp.headers);
     const loc = respHeaders.get("Location");
-    if (loc && loc.startsWith(UPSTREAM_ORIGIN)) {
-      respHeaders.set("Location", incomingUrl.origin + loc.slice(UPSTREAM_ORIGIN.length));
+    if (loc && loc.startsWith(upstreamOrigin)) {
+      respHeaders.set("Location", incomingUrl.origin + loc.slice(upstreamOrigin.length));
     }
 
     if (isStaticAsset && upstreamResp.status === 200) {

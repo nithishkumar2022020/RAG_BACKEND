@@ -1,4 +1,6 @@
 .env
+.env.deploy
+*.env.deploy
 .venv/
 __pycache__/
 *.py[cod]
