@@ -22,17 +22,19 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 # Point to the Forever-$0 Azure Resource Group Bicep template.
 BICEP_FILE="${SCRIPT_DIR}/azure/main.bicep"
 
-# Default dry-run mode to false unless `--dry-run` is passed on the command line.
+# Default dry-run and Cloudflare-skip flags to false unless passed on the command line.
 DRY_RUN=false
+SKIP_CLOUDFLARE=false
 
 # Print usage instructions without exposing any environment variable values.
 usage() {
   cat <<'EOF'
-Usage: ./infra/setup.sh [--dry-run] [--help]
+Usage: ./infra/setup.sh [--dry-run] [--skip-cloudflare] [--help]
 
 Options:
-  --dry-run   Validate required inputs and print planned idempotent steps (secrets redacted) without mutating cloud resources.
-  --help      Show this help message and exit.
+  --dry-run          Validate required inputs and print planned idempotent steps (secrets redacted) without mutating cloud resources.
+  --skip-cloudflare  Skip Wrangler R2/Pages reconciliation when those resources already exist.
+  --help             Show this help message and exit.
 
 Required Environment Variables:
   AZURE_SUBSCRIPTION_ID    Azure subscription GUID
@@ -67,6 +69,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=true
+      shift
+      ;;
+    --skip-cloudflare)
+      SKIP_CLOUDFLARE=true
       shift
       ;;
     -h|--help)
@@ -164,7 +170,11 @@ check_cli() {
 # Check Azure CLI availability for resource group, Entra ID, and Bicep deployments.
 check_cli "az" "Install via 'brew install azure-cli'."
 # Check npx availability for executing Cloudflare Wrangler without global root installs.
-check_cli "npx" "Install Node.js LTS via 'brew install node'."
+if [[ "${SKIP_CLOUDFLARE}" == "false" ]]; then
+  check_cli "npx" "Install Node.js LTS via 'brew install node'."
+else
+  log "Skipping Cloudflare Wrangler check (--skip-cloudflare); reusing existing R2/Pages resources."
+fi
 # Check psql or python3 availability for verifying Neon Postgres connectivity and pgvector.
 if command -v psql >/dev/null 2>&1; then
   DB_CHECK_TOOL="psql"
@@ -238,6 +248,18 @@ if [[ -z "${ENTRA_API_AUDIENCE}" ]]; then
   # Set the deterministic Application ID URI (`api://<appId>`) used as ENTRA_API_AUDIENCE.
   ENTRA_API_AUDIENCE="api://${API_APP_ID}"
   az ad app update --id "${API_APP_ID}" --identifier-uris "${ENTRA_API_AUDIENCE}"
+  # Expose the `access_as_user` delegated OAuth2 permission scope expected by MSAL (`web/src/lib/auth.tsx`).
+  API_OBJECT_ID="$(az ad app show --id "${API_APP_ID}" --query id -o tsv)"
+  EXISTING_SCOPE="$(az rest --method GET --uri "https://graph.microsoft.com/v1.0/applications/${API_OBJECT_ID}?\$select=api" --query "api.oauth2PermissionScopes[?value=='access_as_user'].id | [0]" -o tsv)"
+  if [[ -z "${EXISTING_SCOPE}" ]]; then
+    SCOPE_ID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    az rest \
+      --method PATCH \
+      --uri "https://graph.microsoft.com/v1.0/applications/${API_OBJECT_ID}" \
+      --headers "Content-Type=application/json" \
+      --body "{\"api\":{\"requestedAccessTokenVersion\":2,\"oauth2PermissionScopes\":[{\"id\":\"${SCOPE_ID}\",\"value\":\"access_as_user\",\"type\":\"User\",\"isEnabled\":true,\"adminConsentDisplayName\":\"Access SYNQRA Scholar API\",\"adminConsentDescription\":\"Allows the app to access SYNQRA Scholar on behalf of the signed-in user.\",\"userConsentDisplayName\":\"Access SYNQRA Scholar\",\"userConsentDescription\":\"Allows SYNQRA Scholar to access your research workspaces.\"}]}}" \
+      --output none
+  fi
   # Ensure a corresponding Enterprise Application service principal exists in the tenant.
   az ad sp create --id "${API_APP_ID}" --output none 2>/dev/null || true
 fi
@@ -286,18 +308,22 @@ with psycopg.connect(raw_url, autocommit=True) as conn:
 PY
 fi
 
-# Reconcile the Forever-Free Cloudflare R2 object storage bucket (`10 GB`, `$0` egress).
-log "Ensuring Cloudflare R2 bucket '${R2_BUCKET}' exists..."
-if ! CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler r2 bucket list 2>/dev/null | grep -Fq "${R2_BUCKET}"; then
-  # Create the R2 bucket hinted to APAC (`apac`) near Singapore (`southeastasia`).
-  CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler r2 bucket create "${R2_BUCKET}" --location apac >/dev/null
-fi
+if [[ "${SKIP_CLOUDFLARE}" == "true" ]]; then
+  log "Skipping Cloudflare R2/Pages reconciliation (--skip-cloudflare); reusing '${R2_BUCKET}' and '${CF_PAGES_PROJECT}'."
+else
+  # Reconcile the Forever-Free Cloudflare R2 object storage bucket (`10 GB`, `$0` egress).
+  log "Ensuring Cloudflare R2 bucket '${R2_BUCKET}' exists..."
+  if ! CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler r2 bucket list 2>/dev/null | grep -Fq "${R2_BUCKET}"; then
+    # Create the R2 bucket hinted to APAC (`apac`) near Singapore (`southeastasia`).
+    CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler r2 bucket create "${R2_BUCKET}" --location apac >/dev/null
+  fi
 
-# Reconcile the Forever-Free Cloudflare Pages project (`synqra-scholar`).
-log "Ensuring Cloudflare Pages project '${CF_PAGES_PROJECT}' exists..."
-if ! CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler pages project list 2>/dev/null | grep -Fq "${CF_PAGES_PROJECT}"; then
-  # Create the Cloudflare Pages static hosting project bound to the `main` production branch.
-  CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler pages project create "${CF_PAGES_PROJECT}" --production-branch main >/dev/null
+  # Reconcile the Forever-Free Cloudflare Pages project (`synqra-scholar`).
+  log "Ensuring Cloudflare Pages project '${CF_PAGES_PROJECT}' exists..."
+  if ! CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler pages project list 2>/dev/null | grep -Fq "${CF_PAGES_PROJECT}"; then
+    # Create the Cloudflare Pages static hosting project bound to the `main` production branch.
+    CLOUDFLARE_ACCOUNT_ID="${R2_ACCOUNT_ID}" npx --yes wrangler pages project create "${CF_PAGES_PROJECT}" --production-branch main >/dev/null
+  fi
 fi
 
 # Construct a temporary mode-0600 Bicep parameters JSON file so secrets are never passed on process argv (`ps aux`).
